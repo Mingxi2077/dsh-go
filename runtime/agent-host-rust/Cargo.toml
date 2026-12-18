@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dsh-types",
+    "crates/dsh-protocol",
+    "crates/dsh-storage",
+    "crates/dsh-os",
+    "crates/dsh-agents",
+    "crates/dsh-agent-host",
+]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+dsh-types = { path = "crates/dsh-types" }
+dsh-protocol = { path = "crates/dsh-protocol" }
+dsh-storage = { path = "crates/dsh-storage" }
+dsh-os = { path = "crates/dsh-os" }
+dsh-agents = { path = "crates/dsh-agents" }
+windows = "0.62"
+redb = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+getrandom = "0.4"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

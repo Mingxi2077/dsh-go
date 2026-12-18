@@ -1,0 +1,38 @@
+[package]
+name = "dsh-agents"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+time = { version = "0.3", features = ["parsing"] }
+dsh-types.workspace = true
+dunce = "1"
+dsh-os.workspace = true
+dsh-storage.workspace = true
+redb.workspace = true
+dsh-protocol.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+base64.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+async-trait = "0.1"
+subtle = "2"
+ed25519-dalek = "2"
+bsdiff = "0.2"
+zstd = "0.13"
+async-stream = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+imagesize = "0.14"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
+tempfile = "3"

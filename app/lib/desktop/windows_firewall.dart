@@ -1,14 +1,21 @@
 // Windows Firewall elevation bridge (docs/design/desktop.md, "Windows 防火墙"):
 // asks the Windows runner (`dsh/windows` -> ShellExecuteExW("runas")) to add a
-// Private-network inbound allow rule for the bundled `node.exe`, replacing any
+// Private-network inbound allow rule for the identified host executable, replacing any
 // prior block or stale-path rules. Never prompts automatically; callers invoke
 // [allowHost] only after explicit user consent.
 
-import 'dart:io' show Platform;
+import 'dart:io' show File, Platform;
 
 import 'package:flutter/foundation.dart' show immutable;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+/// The runner accepts the original bundle path, never a path supplied by HTTP.
+String? matchingRustProgram(String bundled, Object? executable) {
+  if (executable is! String) return null;
+  String key(String path) => Platform.isWindows ? path.replaceAll('/', r'\').toLowerCase() : path;
+  return key(File(bundled).resolveSymbolicLinksSync()) == key(executable) ? bundled : null;
+}
 
 /// Outcome of a Windows Firewall elevation request.
 enum WindowsFirewallOutcome {
@@ -18,7 +25,7 @@ enum WindowsFirewallOutcome {
   /// The user dismissed or declined the UAC prompt (`ERROR_CANCELLED`).
   cancelled,
 
-  /// Not running on Windows or the native runner channel is absent.
+  /// No known host program, not on Windows, or the native channel is absent.
   unavailable,
 
   /// Elevation or `netsh` failed (see [WindowsFirewallResult.code]).

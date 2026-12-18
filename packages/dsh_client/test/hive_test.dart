@@ -203,6 +203,44 @@ void main() {
     expect(received, ['same-ms-alive']);
   });
 
+  test('closing a full subscription releases the link for a waiting one', () async {
+    final a = HiveNode('A'), out = <List<Object?>>[];
+    a.feed('big').append('x' * 20000);
+    a.feed('small').append('next');
+    final link = a.link('B', out.add);
+    link.receive(['open', 1, 'A/big']);
+    link.receive(['open', 2, 'A/small']);
+    await _settle();
+    bool delivered() => out.any((f) => f[0] == 'data' && f[1] == 2 && (f[2]! as List).isNotEmpty);
+    expect(delivered(), isFalse);
+    link.receive(['close', 1]);
+    await _settle();
+    expect(delivered(), isTrue);
+  });
+
+  test('a relay only forgets addressed entries after the slowest reader acknowledges', () async {
+    final a = HiveNode('A'), relay = HiveNode('R');
+    a.send('B', 'one');
+    _wire(a, relay);
+    final link = relay.link('B', (_) {});
+    await _settle();
+    link.receive(['open', 1, 'A/to/B']);
+    link.receive(['open', 2, 'A/to/B']);
+    await _settle();
+    final epoch = a.feed('to/B').epoch;
+    link.receive(['ack', 1, epoch, 1]);
+    await _settle();
+    expect(a.feed('to/B').floor, 0);
+    link.receive(['ack', 2, epoch, 1]);
+    await _settle();
+    expect(a.feed('to/B').floor, 1);
+    final late = <Object?>[];
+    final other = relay.link('C', late.add);
+    other.receive(['open', 3, 'A/to/B']);
+    await _settle();
+    expect(late.whereType<List<Object?>>().where((f) => f.first == 'data').first[2], isEmpty);
+  });
+
   test('unknown frame on an active channel does not trim an addressed feed', () async {
     final a = HiveNode('A');
     a.send('B', 'keep-me');

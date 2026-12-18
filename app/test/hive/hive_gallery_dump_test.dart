@@ -23,6 +23,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../chat/support/harness.dart';
 import 'hive_sample.dart';
@@ -64,6 +65,7 @@ void main() {
         Future<void> Function(WidgetTester tester)? act,
       }) {
         testWidgets('$name ${brightness.name}', (tester) async {
+          SharedPreferences.setMockInitialValues({});
           usePhoneView(tester);
           mockClipboard(tester);
           final key = GlobalKey();

@@ -87,6 +87,7 @@ flowchart TB
 | `runtime/patches/` | 上游 DSH 补丁链（唯一应用顺序 + 双哈希锁 + 平台集合） | `runtime/patches/series`、`runtime/patches/pins.json` |
 | `runtime/bridge/dsh-go-bridge/` | App ↔ 引擎 HTTP/WS 桥（`/dsh-go/v1/*`）与预设注入 | `runtime/bridge/dsh-go-bridge/lib/index.js`、`runtime/bridge/dsh-go-bridge/cordis.patch.yml` |
 | `runtime/agent-host/` | 独立外部 agent 进程；自己的端口、鉴权和 `~/.dsh-go/agents` 数据目录，DSH 为可选对端 | `runtime/agent-host/bin/dsh-go-agents.js`、`runtime/agent-host/lib/server.js`、`runtime/agent-host/lib/service/`（安装、守护、自启）、`runtime/agent-host/lib/agents/` |
+| `runtime/agent-host-rust/` | Windows 独立 Rust 宿主，随 Flutter 桌面版打包 | [构建与测试](../runtime/agent-host-rust/README.md)、`runtime/agent-host-rust/crates/dsh-agent-host/src/main.rs`、`tooling/build-desktop-rust-host.ps1` |
 | `runtime/media/dsh-media/` | 捆绑的 Cordis 媒体生成插件（图/视频模型目录与适配器） | `runtime/media/dsh-media/package.json`、`runtime/media/dsh-media/data/models.json` |
 | `runtime/ios/` | iOS 特化运行时（NodeHost C++、手机/浏览器/系统工具、可选 iSH guest、ImageIO 适配） | `runtime/ios/host/`、`runtime/ios/phone/`、`runtime/ios/guest/` |
 | `runtime/ohos/` | 鸿蒙专属本机运行时（Node 宿主、虚拟进程、生命周期、组成器、TinyEMU Linux）；本机 profile 准备限主线程 CLI，iOS 特化移除该启动入口 | `runtime/ohos/README.md`、`runtime/ohos/package/compose-runtime.py`、`runtime/ohos/preload.mjs`、`runtime/ohos/local-web-preload.mjs` |
@@ -198,6 +199,7 @@ DeepSeek 对话导入由 `packages/dsh_client/lib/src/deepseek_import_api.dart` 
 
 | 功能垂线 | UI 入口 | State / 核心逻辑 | Client / Bridge / 原生 / 云端 | 关键契约 / 生成脚本 | 最小验证命令 |
 |---|---|---|---|---|---|
+| **Windows 桌面 Rust 宿主** | `app/lib/desktop/window.dart` | `app/lib/desktop/this_computer.dart`、`app/lib/desktop/local_computer.dart` | `runtime/agent-host-rust/crates/dsh-agent-host/`、`runtime/agent-host-rust/crates/dsh-os/` | [托盘、重连与打包](design/desktop-rust-host.md) | `pwsh -File tooling/test-desktop-rust-host.ps1`，再在 `app/` 跑 `flutter test test/desktop/rust_host_lifecycle_test.dart` |
 | **外壳、三模式与深链** | `app/lib/ui/shell/root_gate.dart`、`app/lib/ui/shell/home_shell.dart`、`app/lib/ui/modes/mode_switch.dart`、`app/lib/ui/features/feature_catalog.dart`、`app/lib/ui/settings/slim_mode_section.dart`、`app/lib/ui/onboarding/slim_step.dart` | `app/lib/main.dart`、`app/lib/app.dart`、`app/lib/state/app_mode_state.dart`、`app/lib/state/ui_mode_state.dart`、`app/lib/state/slim_mode_state.dart`、`app/lib/links/page_links.dart`、`app/lib/ui_config/` | `dsh/app`、`dsh/links`、`dsh/shortcuts` | 新页用 `AppPage`；守 `app/test/arch/import_direction_test.dart` 与 `app/test/ui_config/schema_sync_test.dart` | `(cd app && flutter test test/arch/ test/ui_config/schema_sync_test.dart)` |
 | **对话页与流式渲染** | `app/lib/ui/chat/chat_screen.dart`、`app/lib/ui/chat/chat_list.dart`、`app/lib/ui/chat/chat_rows.dart`、`app/lib/ui/chat/chat_rows_cache.dart`、`app/lib/ui/chat/render/` | `app/lib/state/chat_state.dart`、`app/lib/state/reply_versions_state.dart`、`app/lib/state/cot_translation_state.dart` | `packages/dsh_client/lib/src/session_api.dart`、`packages/dsh_client/lib/src/messages_api.dart`、`packages/dsh_client/lib/src/transcript.dart`、`packages/dsh_client/lib/src/mux.dart` | 守 §2.3 流式性能契约；改行模型必跑 chat 行缓存与几何回归 | `(cd app && flutter test test/chat/chat_rows_test.dart test/chat/chat_rows_cache_test.dart test/chat/stream_geometry_test.dart)` |
 | **会话列表、搜索与安全删除** | `app/lib/ui/shell/sessions_drawer.dart`、`app/lib/ui/shell/session_search_page.dart`、`app/lib/ui/session/`、`app/lib/ui/replay/` | `app/lib/state/sessions_state.dart`、`app/lib/state/session_deletion_state.dart`、`app/lib/state/session_export.dart`、`app/lib/state/session_search.dart` | `packages/dsh_client/lib/src/session_deletion_api.dart`、`runtime/bridge/dsh-go-bridge/lib/session-deletion.js`、`runtime/patches/dsh-session-persistence-jsonl.diff` | 删除前必先读 `/sessions/deletion` `supported:true`；各包删除接缝须与 `runtime/session-deletion/core.mjs` 一起安装 | `node --test runtime/tests/*deletion*.test.mjs` + `(cd packages/dsh_client && dart test)` |
@@ -305,6 +307,7 @@ DeepSeek 对话导入由 `packages/dsh_client/lib/src/deepseek_import_api.dart` 
   - [`docs/design/phone-control.md`](design/phone-control.md) — 手机操控安全门、浮层、特权背景屏与技能录放
   - [`docs/design/phone-runtime.md`](design/phone-runtime.md) — 手机操控运行时契约（含 Kotlin 单测解析的可执行 JSON 示例）
   - [`docs/design/desktop.md`](design/desktop.md) — Windows 桌面版架构、独立主机、Noise 网关配对、防火墙与宽屏界面
+  - [`docs/design/desktop-rust-host.md`](design/desktop-rust-host.md) — 桌面 Rust 宿主接入、托盘归属、主动停机与重连、防火墙路径核对及零 Node 打包
   - [`docs/design/harmonyos/README.md`](design/harmonyos/README.md) — 鸿蒙宿主、运行时、平台通道与语音专题总索引
 - **伙伴、社交、酒馆与桌宠**：
   - [`docs/design/companion.md`](design/companion.md) — 伙伴小屋、记忆、通知留意、常驻与适配契约

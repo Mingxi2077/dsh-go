@@ -109,13 +109,21 @@ class Stream extends Duplex {
   async #send(chunk) {
     for (let at = 0; at < chunk.length;) {
       while (this.#credit <= 0) {
-        await new Promise((resolve, reject) => { this.#waiting = resolve; this.once('close', () => reject(new Error('closed'))); });
+        await new Promise((resolve, reject) => {
+          const onClose = () => reject(new Error('closed'));
+          this.once('close', onClose);
+          this.#waiting = () => { this.off('close', onClose); resolve(); };
+        });
+        if (this.destroyed || this.#reset) throw new Error('closed');
       }
       const size = Math.min(CHUNK, this.#credit, chunk.length - at);
       this.#credit -= size;
       const room = this.wire.send(DATA, this.id, chunk.subarray(at, at + size));
       at += size;
-      if (!room) await this.wire.drained();
+      if (!room) {
+        await this.wire.drained(this);
+        if (this.destroyed || this.#reset) throw new Error('closed');
+      }
     }
   }
 
@@ -128,9 +136,7 @@ class Stream extends Duplex {
   _destroy(failure, done) {
     if (!this.#reset && !(this.#sentEnd && this.#gotEnd)) this.wire.send(RESET, this.id, Buffer.from(failure?.message ?? 'closed'));
     this.wire.forget(this);
-    const wake = this.#waiting;
     this.#waiting = undefined;
-    wake?.();
     done(failure);
   }
 }
@@ -141,7 +147,7 @@ export class Wire extends EventEmitter {
   #next;
   #lastHeard = Date.now();
   #pinged = false;
-  #drain = [];
+  #drain = new Map();
   #messages;
   #running = false;
   #timer;
@@ -155,7 +161,7 @@ export class Wire extends EventEmitter {
     this.#messages = messages;
     this.#next = initiator ? 1 : 2;
     if (autostart) setImmediate(() => this.run());
-    socket.on('drain', () => { for (const { resolve } of this.#drain.splice(0)) resolve(); });
+    socket.on('drain', () => { for (const { resolve } of this.#drain.values()) resolve(); this.#drain.clear(); });
     socket.once('close', () => this.close('connection closed'));
     socket.on('error', () => {});
     this.#timer = setInterval(() => this.#tick(pingMs), Math.max(10, pingMs / 4));
@@ -182,10 +188,10 @@ export class Wire extends EventEmitter {
     return this.socket.write(frame(this.session.encrypt(message)));
   }
 
-  drained() {
+  drained(stream) {
     return new Promise((resolve, reject) => {
-      if (this.closed) return reject(new Error('closed'));
-      this.#drain.push({ resolve, reject });
+      if (this.closed || stream.destroyed) return reject(new Error('closed'));
+      this.#drain.set(stream, { resolve, reject });
     });
   }
 
@@ -197,14 +203,17 @@ export class Wire extends EventEmitter {
     return stream;
   }
 
-  forget(stream) { if (this.#streams.get(stream.id) === stream) this.#streams.delete(stream.id); }
+  forget(stream) {
+    if (this.#streams.get(stream.id) === stream) this.#streams.delete(stream.id);
+    this.#drain.get(stream)?.reject(new Error('closed'));
+    this.#drain.delete(stream);
+  }
 
   close(reason = 'closed') {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.#timer);
     for (const stream of [...this.#streams.values()]) stream.reset(reason);
-    for (const { reject } of this.#drain.splice(0)) reject(new Error('closed'));
     this.socket.destroy();
     this.emit('close', reason);
   }

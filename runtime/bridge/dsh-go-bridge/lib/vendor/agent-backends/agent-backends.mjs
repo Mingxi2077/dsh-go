@@ -25790,16 +25790,26 @@ var AcpConnection = class {
         clearTimeout(deadline);
         resolve5();
       };
-      const terminate = setTimeout(() => {
-        child.kill("SIGKILL");
-      }, 2e3);
+      const windows = process.platform === "win32";
+      const terminate = windows ? void 0 : setTimeout(() => child.kill("SIGKILL"), 2e3);
       const deadline = setTimeout(() => {
         child.off("close", onClose);
         reject(new AcpClosedError("agent process did not close after termination was requested"));
       }, 4e3);
       child.once("close", onClose);
-      child.stdin?.end();
-      child.kill();
+      if (windows) {
+        // Even EOF can let cmd.exe exit before taskkill enumerates its descendants.
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        execFile3(win32.join(process.env.SystemRoot, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 3e3 }, (error) => {
+          if (error && child.exitCode === null && child.signalCode === null) {
+            this.handlers.stderr(error.message);
+            child.kill("SIGKILL");
+          }
+        });
+      } else {
+        child.stdin?.end();
+        child.kill();
+      }
     });
     return this.closing;
   }
@@ -27193,7 +27203,11 @@ async function openAcpSession(backendId, launch, target, host, agentKey, discove
   const history = [];
   const permissions = /* @__PURE__ */ new Map();
   let status = "starting";
-  let preparing;
+  let preparing, cancelTimer;
+  const clearCancel = () => {
+    clearTimeout(cancelTimer);
+    cancelTimer = void 0;
+  };
   let seeded = false;
   let sessionId = target.kind === "resume" ? target.sessionId : "";
   let translator = new AcpTranslator(sessionId, paths, agentKey);
@@ -27277,6 +27291,7 @@ async function openAcpSession(backendId, launch, target, host, agentKey, discove
       exit(info) {
         discovery.connections?.delete(agent);
         if (connection !== agent) return;
+        clearCancel();
         authentication?.dispose();
         if (status === "disposed") return;
         status = "disposed";
@@ -27390,6 +27405,7 @@ async function openAcpSession(backendId, launch, target, host, agentKey, discove
           previous = connection;
           candidates.add(previous);
           discovery.connections?.delete(previous);
+          clearCancel();
           connection = candidate;
           init = candidateInit;
           discovery.init = init;
@@ -27514,6 +27530,7 @@ async function openAcpSession(backendId, launch, target, host, agentKey, discove
       const started = [...translator.userPrompt(input.clientMessageId, input.text, blocks, input.images), { type: "session.status", status: "running" }];
       let finished = false;
       const finish = (events) => {
+        clearCancel();
         finished = true;
         const settled = settleAll();
         if (status === "disposed") return emit([...settled, ...events]);
@@ -27539,11 +27556,18 @@ async function openAcpSession(backendId, launch, target, host, agentKey, discove
         if (status === "running") status = "idle";
       } else if (status === "running" || status === "requires-action") {
         connection.notify("session/cancel", { sessionId });
+        // A notification has no RPC reply. Only the prompt's end releases the turn.
+        const agent = connection;
+        cancelTimer ??= setTimeout(() => {
+          host.warn(`${backendId}: session/cancel timed out; terminating agent`);
+          void agent.close().catch((error) => agent.finish({ code: null, signal: null, error }));
+        }, DEFAULT_FORCE_SETTLE_MS);
         emit(settleAll());
       }
       return Promise.resolve({ stillQueued: [], outcome: "confirmed" });
     },
     async dispose() {
+      clearCancel();
       discovery.connections?.delete(connection);
       if (status !== "disposed") {
         authentication?.dispose();

@@ -109,6 +109,7 @@ class _Reader {
   final _Copy? copy;
   String? epoch;
   int pos;
+  int done = 0;
   bool first = true;
   bool over;
 
@@ -446,6 +447,7 @@ class HiveNode {
       case ['close', final int ch, ...]:
         final reader = link._serving.remove(ch);
         if (reader != null) _stopServing(reader);
+        _pump(link);
     }
   }
 
@@ -514,7 +516,10 @@ class HiveNode {
     final reader = _Reader(link, ch, feed, copy, from, over: !agrees, rank: rank);
     if (addressed) {
       reader.onDone = (pos) {
-        if (copy != null) return _doneWith(copy.sub, pos);
+        if (copy != null) {
+          reader.done = max(reader.done, pos);
+          return _ackCopy(copy);
+        }
         if (pos <= feed.floor) return;
         _record({'trim': own, 'pos': pos});
         feed.trim(pos);
@@ -560,6 +565,7 @@ class HiveNode {
         if (change.reset) {
           feed.restart(change.epoch, change.floor ?? 0);
           for (final reader in copy.readers) {
+            reader.done = 0;
             reader.over = true;
           }
         }
@@ -577,6 +583,13 @@ class HiveNode {
     return copy;
   }
 
+  // A second route may still be draining the same addressed feed.
+  void _ackCopy(_Copy copy) {
+    final done = copy.readers.map((reader) => reader.done).reduce(min);
+    _doneWith(copy.sub, done);
+    if (done > copy.feed.floor) copy.feed.trim(done);
+  }
+
   void _stopServing(_Reader reader) {
     reader.feed.readers.remove(reader.wake);
     if (reader.feed.readers.isEmpty) reader.feed.onLeft?.call();
@@ -584,7 +597,10 @@ class HiveNode {
     final copy = reader.copy;
     if (copy == null) return;
     copy.readers.remove(reader);
-    if (copy.readers.isNotEmpty) return;
+    if (copy.readers.isNotEmpty) {
+      if (reader.rank == 0) _ackCopy(copy);
+      return;
+    }
     copy.sub.close();
     _copies.remove(copy.name);
   }

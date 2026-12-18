@@ -30,9 +30,13 @@ function send(res, status, body) {
 }
 
 async function readJson(req) {
-  let text = '';
-  for await (const chunk of req) if ((text += chunk).length > 4096) break;
-  try { return Object(JSON.parse(text)); } catch { return {}; }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    if ((bytes += chunk.length) > 4096) return {};
+    chunks.push(chunk);
+  }
+  try { return Object(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { return {}; }
 }
 
 function error(res, status, code, message) { send(res, status, { error: { code, message } }); }
@@ -177,13 +181,13 @@ export async function startAgentHost({ host = '127.0.0.1', port = 0, dataRoot = 
   const hostname = address.family === 'IPv6' ? `[${address.address}]` : address.address;
   // Reached from this computer, where an address such as 0.0.0.0 is not one to connect to.
   const local = { '0.0.0.0': '127.0.0.1', '::': '[::1]' }[address.address] ?? hostname;
-  gateway = new Gateway({
-    dataRoot, version: VERSION, token: () => token, node: () => hub.node, dsh, logger: diagnosticLog,
-    target: () => ({ host: local.replace(/^\[|\]$/g, ''), port: address.port }),
-    // DSH_GO_GATEWAY_HOST: where the gateway listens (default every interface); 127.0.0.1 for runs that must not meet a firewall.
-    ...process.env.DSH_GO_GATEWAY_HOST ? { listen: { host: process.env.DSH_GO_GATEWAY_HOST } } : {}, ...gatewayOptions,
-  });
   try {
+    gateway = new Gateway({
+      dataRoot, version: VERSION, token: () => token, node: () => hub.node, dsh, logger: diagnosticLog,
+      target: () => ({ host: local.replace(/^\[|\]$/g, ''), port: address.port }),
+      // DSH_GO_GATEWAY_HOST: where the gateway listens (default every interface); 127.0.0.1 for runs that must not meet a firewall.
+      ...process.env.DSH_GO_GATEWAY_HOST ? { listen: { host: process.env.DSH_GO_GATEWAY_HOST } } : {}, ...gatewayOptions,
+    });
     release = await claimHost(dataRoot, { v: 1, url: `http://${local}:${address.port}`, token, pid: process.pid, version: VERSION, build });
   } catch (failure) {
     await close();

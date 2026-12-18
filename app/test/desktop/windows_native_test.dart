@@ -318,6 +318,26 @@ void main() {
       expect(DesktopWindow.instance.isTrayReady, isFalse);
     });
 
+    test('an initial Shell failure can recover and a lost tray cannot hide the window', () async {
+      messenger.setMockMethodCallHandler(windowsChannel, (call) async {
+        if (call.method == 'trayInit') throw PlatformException(code: 'tray_unavailable');
+        return true;
+      });
+      await DesktopWindow.instance.debugInitTray();
+      Future<void> notify(String event) => messenger.handlePlatformMessage(
+        'dsh/windows',
+        const StandardMethodCodec().encodeMethodCall(MethodCall('onTrayAction', event)),
+        (_) {},
+      );
+      expect(DesktopWindow.instance.isTrayReady, isFalse);
+      await notify('restored');
+      expect(DesktopWindow.instance.isTrayReady, isTrue);
+      await notify('unavailable');
+      expect(DesktopWindow.instance.isTrayReady, isFalse);
+      await notify('restored');
+      expect(DesktopWindow.instance.isTrayReady, isTrue);
+    });
+
     test('when tray initialization fails, close quits instead of hiding into an invisible tray', () async {
       messenger.setMockMethodCallHandler(windowsChannel, (call) async {
         winCalls.add(call);
@@ -429,7 +449,10 @@ class _ReadyLocalHost extends LocalHost {
   final AgentHostPlace ready;
 
   @override
-  Future<AgentHostPlace> ensure() async => ready;
+  String? get program => place.bundledNode;
+
+  @override
+  Future<AgentHostPlace> ensure({bool reconnect = false}) async => ready;
 }
 
 class _FakeWindowsFirewall extends WindowsFirewallChannel {

@@ -25,19 +25,19 @@ export class PeerDefaults {
   }
 
   /** Agents not named keep what they have. */
-  async keep(defaults) {
-    const before = await this.#read(), all = { ...before, ...clean(defaults) };
-    if (JSON.stringify(all) === JSON.stringify(before)) return;
-    this.#all = Promise.resolve(all);
-    const snapshot = JSON.stringify(all);
+  keep(defaults) {
     const op = this.#writing.then(async () => {
+      const before = await this.#read(), all = { ...before, ...clean(defaults) };
+      const snapshot = JSON.stringify(all);
+      if (snapshot === JSON.stringify(before)) return;
       await mkdir(dirname(this.#file), { recursive: true, mode: 0o700 });
       const tmp = `${this.#file}.${process.pid}.${++this.#seq}.tmp`;
       await writeFile(tmp, snapshot, { mode: 0o600 });
       await rename(tmp, this.#file);
+      this.#all = Promise.resolve(all);
     });
     this.#writing = op.catch(() => {});
-    await op;
+    return op;
   }
 
   get pending() {

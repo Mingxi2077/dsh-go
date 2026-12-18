@@ -239,10 +239,10 @@ export class Node {
     if (type === 'data') return this.#take(link, ch, ...args);
     const reader = link.serving.get(ch);
     if (!reader) return;
-    if (type === 'close') { link.serving.delete(ch); return this.#stopServing(reader); }
+    if (type === 'close') { link.serving.delete(ch); this.#stopServing(reader); return this.#pump(link); }
     if (type !== 'ack') return;
     const [epoch, done] = args;
-    if (epoch !== reader.epoch) return; // about the writer's earlier life
+    if (reader.over || epoch !== reader.epoch) return; // about the writer's earlier life
     while (reader.inflight[0]?.[0] <= done) this.#landed(link, reader, reader.inflight.shift());
     reader.onDone?.(done);
     this.#pump(link);
@@ -293,7 +293,11 @@ export class Node {
     }
     const reader = { link, ch, feed, copy, epoch: from.epoch, pos: from.after ?? 0, first: true, over: !agrees, inflight: [], flight: 0, turn: 0, rank: addressed ? 0 : own.startsWith('b/') ? 2 : 1 };
     if (addressed) reader.onDone = pos => {
-      if (copy) return this.#done(copy.sub, pos);
+      if (copy) {
+        reader.done = Math.max(reader.done ?? 0, pos);
+        this.#done(copy.sub, pos);
+        return this.#trimCopy(copy);
+      }
       if (pos <= feed.floor) return;
       this.#write({ trim: own, pos });
       feed.trim(pos);
@@ -302,7 +306,7 @@ export class Node {
     feed.readers.add(reader.wake);
     copy?.readers.add(reader);
     link.serving.set(ch, reader);
-    if (addressed && agrees) reader.onDone(from.done);
+    if (addressed && agrees) reader.onDone(from.done ?? 0);
     this.#pump(link);
   }
 
@@ -334,13 +338,26 @@ export class Node {
     return copy;
   }
 
+  // ACKs go upstream at once, but a slower route may still need our copy.
+  #trimCopy({ feed, readers }) {
+    let through = feed.head;
+    for (const reader of readers) {
+      if (reader.over) return;
+      through = Math.min(through, reader.done ?? 0);
+    }
+    if (through > feed.floor) feed.trim(through);
+  }
+
   #stopServing({ feed, copy, wake, ...reader }) {
     feed.readers.delete(wake);
     if (feed.readers.size === 0) feed.onLeft?.();
     if (reader.rank) reader.link.flight -= reader.flight;
     if (!copy) return;
     for (const held of copy.readers) if (held.link === reader.link && held.ch === reader.ch) copy.readers.delete(held);
-    if (copy.readers.size > 0) return;
+    if (copy.readers.size > 0) {
+      if (copy.sub.relay) this.#trimCopy(copy);
+      return;
+    }
     copy.sub.close();
     this.copies.delete(copy.name);
   }
@@ -368,7 +385,7 @@ export class Node {
     if (!over && !first && reader.pos >= feed.head) return false;
     if (over) {
       if (reader.rank) link.flight -= reader.flight;
-      Object.assign(reader, { epoch: feed.epoch, pos: feed.floor, over: false, flight: 0, inflight: [] });
+      Object.assign(reader, { epoch: feed.epoch, pos: feed.floor, done: feed.floor, over: false, flight: 0, inflight: [] });
     }
     const room = reader.rank === 0 ? MESSAGES - reader.flight : link.budget - link.flight;
     const entries = room > 0 ? feed.after(reader.pos, Math.min(CHUNK, room)) : [];

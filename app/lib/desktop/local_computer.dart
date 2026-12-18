@@ -5,6 +5,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,10 +14,12 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import '../remote/ssh/agent_host_package.dart';
 import '../state/agent_host_state.dart' show agentHostPackageProvider;
 import '../state/app_info.dart';
+import '../state/draft_store.dart';
 import '../state/connection_state.dart' show thisHostPlaceProvider;
 import '../state/hosts_state.dart' show HostRef, defaultHostProvider;
 import 'dsh_presence.dart';
 import 'this_computer.dart';
+import 'window.dart';
 import 'windows_firewall.dart';
 
 enum LocalHostFailure { noNode, oldNode, failed }
@@ -35,10 +38,20 @@ class LocalHostException implements Exception {
 
 /// Where things are on this computer; tests give a temporary home.
 class LocalHostPlace {
-  const LocalHostPlace({required this.home, this.bundledNode, this.dataRoot, this.environment = const {}});
+  const LocalHostPlace({required this.home, this.exeDir, this.bundledNode, this.dataRoot, this.environment = const {}});
 
   /// Where `.dsh-go` is.
   final Directory home;
+  final Directory? exeDir;
+
+  String? get bundledRustHost {
+    final external = environment['DSH_GO_RUST_HOST'];
+    if (external != null && File(external).existsSync()) return File(external).absolute.path;
+    final dir = exeDir ?? File(Platform.resolvedExecutable).parent;
+    final name = Platform.isWindows ? 'dsh-agent-host.exe' : 'dsh-agent-host';
+    final bundled = File('${dir.path}/data/host/$name');
+    return bundled.existsSync() ? bundled.path : null;
+  }
 
   /// The Node that ships with the app (`<exe dir>/data/node/node`), when it is there.
   final String? bundledNode;
@@ -57,13 +70,24 @@ class LocalHostPlace {
     final home = Directory(env['USERPROFILE'] ?? env['HOME'] ?? '.');
     final exe = File(Platform.resolvedExecutable).parent.path;
     final node = File('$exe/data/node/${Platform.isWindows ? 'node.exe' : 'node'}');
-    return LocalHostPlace(home: home, bundledNode: node.existsSync() ? node.path : null);
+    return LocalHostPlace(
+      home: home,
+      bundledNode: node.existsSync() ? node.path : null,
+      environment: {'DSH_GO_RUST_HOST': ?env['DSH_GO_RUST_HOST']},
+    );
   }
 }
 
 /// The agent host of this computer.
 class LocalHost {
-  LocalHost({required this.place, required this.loadPackage, this.packageId, this.probeAttempts = 3});
+  LocalHost({
+    required this.place,
+    required this.loadPackage,
+    this.packageId,
+    this.probeAttempts = 3,
+    this.enableHostTray = true,
+    this.uiExecutable,
+  });
 
   final LocalHostPlace place;
   final Future<AgentHostPackage> Function() loadPackage;
@@ -71,21 +95,51 @@ class LocalHost {
   /// When set, lets [ensure] skip loading the bundled asset package once an equal or newer version is already installed.
   final String? packageId;
   final int probeAttempts;
+  final bool enableHostTray;
+  final String? uiExecutable;
+  int _ensureEpoch = 0;
+  String? _rustProgram;
+  String? _engine;
+  ({AgentHostPlace host, String program})? _started;
 
-  /// A running host, installed and started first when there is none, and brought up to the
-  /// version this app carries (it takes over itself once no agent works).
-  Future<AgentHostPlace> ensure() async {
+  // A Node host started outside this app may use a different executable.
+  String? get program => _engine == 'node' ? _started?.program : _rustProgram;
+  bool get _stopped => _engine != 'node' && File('${place.data.path}/stopped.json').existsSync();
+  bool hostOwnsTray = false;
+
+  String _entry(AgentHostInstalled installed) =>
+      '${place.root.path}/host/versions/${installed.hash}/bin/dsh-go-agents.js';
+
+  /// A bundled Rust binary needs neither Node nor the JS package installer.
+  Future<AgentHostPlace> ensure({bool reconnect = false}) async {
+    final epoch = ++_ensureEpoch;
+    final rust = place.bundledRustHost;
+    _engine = rust == null ? 'node' : 'probing';
+    _rustProgram = null;
+    hostOwnsTray = false;
+    if (rust != null) {
+      _started = null;
+      return _ensureRust(rust, reconnect);
+    }
     final (initialInstalled, running) = await (_installed(), _running()).wait;
+    _checkEpoch(epoch);
     var installed = initialInstalled;
+    if (running == null || running.port != _started?.host.port || running.token != _started?.host.token) {
+      _started = null;
+    }
+    final repair =
+        running == null &&
+        installed != null &&
+        (!await File(_entry(installed)).exists() || !await File('${place.root.path}/host/run.mjs').exists());
     final needsPackage =
-        installed == null || packageId == null || AgentHostPackage.isVersionNewer(packageId!, installed.id);
+        repair || installed == null || packageId == null || AgentHostPackage.isVersionNewer(packageId!, installed.id);
     String? node;
     if (needsPackage) {
       final package = await loadPackage();
       final newer =
           installed == null ||
           installed.hash != package.hash && installed.failed != package.hash && package.isNewerThan(installed.id);
-      if (newer) {
+      if (repair || newer) {
         node = await _findNode();
         await _install(node, package);
         installed =
@@ -94,19 +148,111 @@ class LocalHost {
     }
     if (running != null) return running;
     node ??= await _findNode();
-    final printed = await _node(node, [
-      '${place.root.path}/host/versions/${installed.hash}/bin/dsh-go-agents.js',
+    final printed = await _runHost(node, [
+      _entry(installed),
       'start',
       '--json',
       ..._data,
     ], const Duration(seconds: 75));
+    _checkEpoch(epoch);
     final lines = const LineSplitter().convert(printed.trim());
     final started = AgentHostPlace.parse(lines.isEmpty ? null : lines.last);
     if (started == null || await _answers(started) == null) {
       throw LocalHostException(LocalHostFailure.failed, printed);
     }
+    _started = (host: started, program: node);
     return started;
   }
+
+  Future<AgentHostPlace> _ensureRust(String rust, bool reconnect) async {
+    final epoch = _ensureEpoch;
+    final running = await _running(rust: rust);
+    _checkEpoch(epoch);
+    if (running != null) {
+      if (uiExecutable != null) {
+        final connection = _loopback(running);
+        final tray = hostOwnsTray;
+        hostOwnsTray = false;
+        try {
+          final response = await connection.postJson('/dsh-go/v1/host', {
+            'action': 'register-ui',
+            'executable': uiExecutable,
+          });
+          _checkEpoch(epoch);
+          if (response.statusCode >= 200 && response.statusCode < 300) {
+            if (response.text.isEmpty) {
+              hostOwnsTray = tray;
+            } else {
+              _hostStatus(response.text, rust);
+            }
+          } else if (_engine != 'node' || !const {404, 405, 501}.contains(response.statusCode)) {
+            throw DshHttpException(response.statusCode, 'register-ui failed');
+          }
+        } finally {
+          connection.close();
+        }
+      }
+      return running;
+    }
+    await place.root.create(recursive: true);
+    // A stop may have landed while probing a stale endpoint.
+    if (reconnect && _stopped) throw const LocalHostException(LocalHostFailure.failed, 'Host stopped');
+    final printed = await _runHost(rust, [
+      'start',
+      '--json',
+      ..._data,
+      if (reconnect) '--reconnect',
+      enableHostTray ? '--tray' : '--no-tray',
+      if (uiExecutable != null) ...['--launch-ui', uiExecutable!],
+    ], const Duration(seconds: 75));
+    _checkEpoch(epoch);
+    final started = _endpoint(printed);
+    if (started == null || await _answers(started, rust: rust) == null) {
+      throw const LocalHostException(LocalHostFailure.failed, 'Rust host did not return a live endpoint');
+    }
+    return started;
+  }
+
+  static AgentHostPlace? _endpoint(String? text) {
+    if (text == null) return null;
+    try {
+      if (jsonDecode(text) case {'port': int port, 'token': String token}
+          when port > 0 && port <= 65535 && token.isNotEmpty) {
+        return AgentHostPlace(port: port, token: token);
+      }
+    } on FormatException {
+      return null;
+    }
+    return AgentHostPlace.parse(text);
+  }
+
+  void _checkEpoch(int epoch) {
+    if (epoch != _ensureEpoch) throw StateError('host discovery superseded');
+  }
+
+  void _hostStatus(String text, String rust) {
+    final Object? status;
+    try {
+      status = jsonDecode(text);
+    } on FormatException {
+      throw const DshProtocolException('invalid Rust host status');
+    }
+    if (status is! Map<String, dynamic> ||
+        status['engine'] != 'rust' ||
+        status['trayOwned'] is! bool ||
+        status['v'] is! int ||
+        status['v'] != 1 ||
+        status['version'] is! String ||
+        (status['version'] as String).trim().isEmpty) {
+      throw const DshProtocolException('invalid Rust host status');
+    }
+    _engine = 'rust';
+    _rustProgram = matchingRustProgram(rust, status['executable']);
+    hostOwnsTray = status['trayOwned'] as bool;
+  }
+
+  static DshConnection _loopback(AgentHostPlace found) =>
+      found.connection(Uri(scheme: 'http', host: '127.0.0.1', port: found.port));
 
   List<String> get _data => place.dataRoot == null ? const [] : ['--data', place.dataRoot!.path];
 
@@ -114,17 +260,35 @@ class LocalHost {
       AgentHostInstalled.parse(await _read(File('${place.root.path}/host/state.json')));
 
   /// `host.json` outlives a crash: the host counts only when it answers.
-  Future<AgentHostPlace?> _running() async {
-    final found = AgentHostPlace.parse(await _read(File('${place.data.path}/host.json')));
-    return found == null ? null : await _answers(found);
+  Future<AgentHostPlace?> _running({String? rust}) async {
+    final epoch = _ensureEpoch;
+    final text = await _read(File('${place.data.path}/host.json'));
+    _checkEpoch(epoch);
+    final found = rust == null ? AgentHostPlace.parse(text) : _endpoint(text);
+    return found == null ? null : await _answers(found, rust: rust);
   }
 
-  Future<AgentHostPlace?> _answers(AgentHostPlace found) async {
-    final connection = found.connection(Uri(scheme: 'http', host: '127.0.0.1', port: found.port));
+  Future<AgentHostPlace?> _answers(AgentHostPlace found, {String? rust}) async {
+    final epoch = _ensureEpoch;
+    final connection = _loopback(found);
     try {
       for (var attempt = 0; ; attempt++) {
         try {
+          if (rust != null) {
+            final response = await connection.get('/dsh-go/v1/host', timeout: const Duration(seconds: 10));
+            _checkEpoch(epoch);
+            if (response.statusCode == 200) {
+              _hostStatus(response.text, rust);
+              return found;
+            }
+            // An older Node host may already be serving this data directory.
+            if (!const {404, 405, 501}.contains(response.statusCode)) {
+              throw DshHttpException(response.statusCode, 'host status failed');
+            }
+          }
           await connection.agentHostPing();
+          _checkEpoch(epoch);
+          _engine = 'node';
           return found;
         } on DshException catch (error) {
           // Changing over (not there yet, or closing) is given a moment; anything else is no.
@@ -149,14 +313,14 @@ class LocalHost {
   /// Unpacks [package] beside what is installed and lets it install itself. Nothing is deleted
   /// here: the host tidies its own folder.
   Future<void> _install(String node, AgentHostPackage package) async {
-    final name = 'incoming-${DateTime.now().microsecondsSinceEpoch.toRadixString(16)}';
+    final name = 'incoming-${Random.secure().nextInt(1 << 32).toRadixString(16).padLeft(8, '0')}';
     final target = Directory('${place.root.path}/$name');
     for (final MapEntry(:key, :value) in package.files.entries) {
       final file = File('${target.path}/$key');
       await file.parent.create(recursive: true);
       await file.writeAsBytes(value);
     }
-    await _node(node, [
+    await _runHost(node, [
       '${target.path}/bin/dsh-go-agents.js',
       'update',
       '--id',
@@ -165,9 +329,9 @@ class LocalHost {
     ], const Duration(minutes: 2));
   }
 
-  Future<String> _node(String node, List<String> args, Duration timeout) async {
+  Future<String> _runHost(String program, List<String> args, Duration timeout) async {
     final result = await Process.run(
-      node,
+      program,
       args,
       workingDirectory: place.root.path,
       environment: {...place.environment, 'HOME': place.home.path, 'USERPROFILE': place.home.path},
@@ -175,7 +339,11 @@ class LocalHost {
       stderrEncoding: utf8,
     ).timeout(timeout);
     if (result.exitCode != 0) {
-      throw LocalHostException(LocalHostFailure.failed, '${result.stdout}${result.stderr}'.trim());
+      // Rust reserves stdout for the authenticated endpoint, even if startup fails.
+      final output = args.first == 'start'
+          ? 'exit ${result.exitCode}: ${result.stderr}'
+          : '${result.stdout}${result.stderr}';
+      throw LocalHostException(LocalHostFailure.failed, output.trim());
     }
     return result.stdout as String;
   }
@@ -187,10 +355,15 @@ class LocalHost {
     String? old;
     for (final candidate in candidates) {
       try {
-        final result = await Process.run(candidate, ['-p', 'process.versions.node']);
-        final version = '${result.stdout}'.trim();
+        final result = await Process.run(
+          candidate,
+          ['-p', 'JSON.stringify([process.versions.node, process.execPath])'],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
         if (result.exitCode != 0) continue;
-        if ((int.tryParse(version.split('.').first) ?? 0) >= 22) return candidate;
+        final [String version, String program] = jsonDecode(result.stdout as String) as List;
+        if ((int.tryParse(version.split('.').first) ?? 0) >= 22) return program;
         old = version;
       } on ProcessException {
         continue;
@@ -240,6 +413,7 @@ final localHostProvider = Provider<LocalHost>(
     place: ref.watch(localHostPlaceProvider),
     loadPackage: () => ref.read(agentHostPackageProvider.future),
     packageId: AppInfo.version,
+    uiExecutable: Platform.resolvedExecutable,
   ),
 );
 
@@ -247,6 +421,8 @@ final localHostProvider = Provider<LocalHost>(
 final localComputerRetryProvider = Provider<Duration>((ref) => const Duration(seconds: 2));
 
 class LocalComputerController extends ThisComputerController {
+  LocalComputerController({this.window});
+  final DesktopWindow? window;
   int _round = 0;
   int _ups = 0;
   DshConnection? _connection;
@@ -258,16 +434,14 @@ class LocalComputerController extends ThisComputerController {
   ThisComputer build() {
     ref.onDispose(() {
       _round++;
-      _cancelWatch?.call();
-      _cancelWatch = null;
-      _connection?.close();
+      _disconnect();
     });
     unawaited(_run(++_round));
     return const ThisComputer();
   }
 
   /// The connection to the host that is up now, else null.
-  DshConnection? get connection => _connection != null && _place != null ? _connection : null;
+  DshConnection? get connection => _connection;
 
   /// Which run of the host this is (it changes whenever the host comes up again, even on its old port), else null.
   String? get hostKey => _place == null ? null : '$_round/$_ups';
@@ -277,23 +451,38 @@ class LocalComputerController extends ThisComputerController {
 
   bool _current(int round) => ref.mounted && round == _round;
 
-  @override
-  Future<void> retry() {
+  void _disconnect() {
     _cancelWatch?.call();
     _cancelWatch = null;
+    _connection?.close();
+    _connection = null;
+    _place = null;
+    if (_placed.isCompleted) _placed = Completer<AgentHostPlace>();
+  }
+
+  @override
+  Future<void> retry() {
+    _disconnect();
     state = const ThisComputer();
     return _run(++_round);
+  }
+
+  Future<void> _setHostTray(bool owned) async {
+    await window?.setHostTray(owned, flushDrafts: () => ref.read(draftStoreProvider.notifier).flush());
   }
 
   Future<void> _run(int round) async {
     var announced = false;
     while (_current(round)) {
+      final host = ref.read(localHostProvider);
       try {
-        final found = await ref.read(localHostProvider).ensure();
+        if (announced && host._stopped) {
+          throw const LocalHostException(LocalHostFailure.failed, 'Host stopped');
+        }
+        final found = await host.ensure(reconnect: announced);
         if (!_current(round)) return;
-        _cancelWatch?.call();
-        _cancelWatch = null;
-        _connection?.close();
+        await _setHostTray(host.hostOwnsTray);
+        if (!_current(round)) return;
         final connection = _connection = found.connection(Uri(scheme: 'http', host: '127.0.0.1', port: found.port));
         _place = found;
         _ups++;
@@ -303,7 +492,7 @@ class LocalComputerController extends ThisComputerController {
         await watchGateway(
           connection,
           (next) {
-            if (!_current(round)) return;
+            if (!_current(round) || !identical(connection, _connection)) return;
             announced = true;
             state = ThisComputer(phase: ThisComputerPhase.ready, gateway: next, hostEpoch: epoch);
           },
@@ -318,16 +507,26 @@ class LocalComputerController extends ThisComputerController {
         if (!announced) throw const HttpException('watch closed before initial state');
       } on Object catch (error) {
         if (!_current(round)) return;
-        // Before the first answer the person is told; after it the host may only be restarting.
-        if (!announced) {
+        // Either a Rust host or an already running Node host can reject register-ui.
+        final rejected =
+            error is DshHttpException &&
+            (error.statusCode >= 400 && error.statusCode < 500 && !const {408, 429}.contains(error.statusCode) ||
+                error.statusCode == 501);
+        if (!announced || rejected || host._stopped) {
+          _disconnect();
+          host.hostOwnsTray = false;
+          if (error is DshException) {
+            await _setHostTray(false);
+            if (!_current(round)) return;
+          }
           state = ThisComputer(phase: ThisComputerPhase.failed, error: error);
           return;
         }
       }
       // The host went away or the watch ended: look for it again, which starts it when it is gone.
       if (!_current(round)) return;
-      _place = null;
-      _placed = Completer<AgentHostPlace>();
+      _disconnect();
+      state = const ThisComputer();
       await Future<void>.delayed(ref.read(localComputerRetryProvider));
     }
   }
@@ -335,7 +534,8 @@ class LocalComputerController extends ThisComputerController {
   Future<void> _do(String action, {String? link, String? name, String? id}) async {
     final connection = _connection ?? (throw StateError('the host is not up'));
     final gateway = await connection.gatewayDo(action, link: link, name: name, id: id);
-    if (ref.mounted) state = ThisComputer(phase: ThisComputerPhase.ready, gateway: gateway, hostEpoch: _ups);
+    if (!ref.mounted || !identical(connection, _connection)) return;
+    state = ThisComputer(phase: ThisComputerPhase.ready, gateway: gateway, hostEpoch: _ups);
   }
 
   @override
@@ -355,9 +555,20 @@ class LocalComputerController extends ThisComputerController {
 
   @override
   Future<WindowsFirewallResult> allowFirewall() async {
-    final program = ref.read(localHostPlaceProvider).bundledNode;
+    final host = ref.read(localHostProvider);
+    final program = host.program;
+    final connection = _connection;
+    // A null native argument selects Node, so never send one during Rust discovery.
+    if (connection == null || (host._engine == 'rust' || host._engine == 'probing') && program == null) {
+      return const WindowsFirewallResult(
+        outcome: WindowsFirewallOutcome.failed,
+        code: 'invalid_program',
+        message: 'Restart the host from this installation before allowing it through the firewall.',
+      );
+    }
+    if (program == null) return const WindowsFirewallResult.unavailable();
     final result = await ref.read(windowsFirewallProvider).allowHost(program: program);
-    if (result.isAllowed && ref.mounted && _connection != null) {
+    if (result.isAllowed && ref.mounted && identical(connection, _connection)) {
       await _do('firewall');
     }
     return result;
@@ -397,13 +608,15 @@ class LocalDshPresence extends DshPresenceController {
     _host = _computer.hostKey;
     if (connection == null) return null;
     final found = _presence(await connection.dshOnComputer());
-    if (!ref.mounted) return found;
+    if (!_current(connection)) return null;
     // The connection to this computer starts DSH by itself, which this does not see happen: look again for a while.
     if (found.installed && !found.running && _looks++ < 20) {
       _poll = Timer(const Duration(seconds: 3), ref.invalidateSelf);
     }
     return found;
   }
+
+  bool _current(DshConnection connection) => ref.mounted && identical(connection, _computer.connection);
 
   static DshPresence _presence(DshOnComputer found) =>
       DshPresence(installed: found.installed, version: found.version, running: found.running);
@@ -420,19 +633,20 @@ class LocalDshPresence extends DshPresenceController {
     if (connection == null) return;
     try {
       final found = await action(connection);
+      if (!_current(connection)) return;
       if (found.running) _cancelPoll();
-      if (ref.mounted) state = AsyncData(_presence(found));
+      state = AsyncData(_presence(found));
     } on Object catch (error, stack) {
-      if (ref.mounted) state = AsyncError<DshPresence?>(error, stack);
+      if (_current(connection)) state = AsyncError<DshPresence?>(error, stack);
     }
   }
 }
 
 /// What the desktop app puts over the providers so that this computer is a host of the app, and
 /// the one it starts on.
-List<Override> thisComputerOverrides() => [
+List<Override> thisComputerOverrides({DesktopWindow? window}) => [
   defaultHostProvider.overrideWithValue(HostRef.thisComputer),
-  thisComputerProvider.overrideWith(LocalComputerController.new),
+  thisComputerProvider.overrideWith(() => LocalComputerController(window: window)),
   dshPresenceProvider.overrideWith(LocalDshPresence.new),
   thisHostPlaceProvider.overrideWith(
     (ref) =>

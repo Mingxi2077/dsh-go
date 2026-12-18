@@ -6,7 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app.dart';
-import 'desktop/local_computer.dart' show thisComputerOverrides;
+import 'desktop/local_computer.dart' show LocalHostPlace, localHostPlaceProvider, thisComputerOverrides;
 import 'desktop/platform.dart';
 import 'desktop/ui/window_controls.dart' show windowControlsProvider;
 import 'desktop/window.dart';
@@ -43,17 +43,22 @@ Future<void> _startApp() async {
   registerPageLink(tavernPageLink, () => const TavernHomePage());
   // Edge-to-edge with transparent system bars; pages refine the icon brightness
   // through AnnotatedRegion(dshSystemOverlay(...)).
-  if (isDesktop) {
+  final local = isDesktop ? LocalHostPlace.ofThisComputer() : null;
+  if (local != null) {
     // No system bars to colour; the window is set up (frameless, remembered place, tray) first.
-    await DesktopWindow.instance.init();
+    await DesktopWindow.instance.init(deferTray: local.bundledRustHost != null);
   } else {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setSystemUIOverlayStyle(dshSystemOverlay(PlatformDispatcher.instance.platformBrightness));
   }
   runApp(
     ProviderScope(
-      overrides: isDesktop
-          ? [...thisComputerOverrides(), windowControlsProvider.overrideWithValue(DesktopWindow.instance)]
+      overrides: local != null
+          ? [
+              localHostPlaceProvider.overrideWithValue(local),
+              ...thisComputerOverrides(window: DesktopWindow.instance),
+              windowControlsProvider.overrideWithValue(DesktopWindow.instance),
+            ]
           : const [],
       child: const DshApp(),
     ),

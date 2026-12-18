@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dsh_app/desktop/local_computer.dart';
@@ -25,6 +26,9 @@ class RealHost {
   final AgentHostPlace place;
   final DshConnection connection;
 
+  static String get nodePath =>
+      (Process.runSync('node', ['-p', 'process.execPath'], stdoutEncoding: utf8).stdout as String).trim();
+
   /// A home that finds no DSH of anyone's: the host looks on PATH and in the usual folders under
   /// the home, so both are only Node's and the temporary home's.
   static LocalHostPlace placeIn(Directory home, {List<String> onPath = const []}) => LocalHostPlace(
@@ -32,7 +36,7 @@ class RealHost {
     environment: {
       'DSH_HOME': '${home.path}/no-dsh',
       'PATH': [
-        File('${Process.runSync('node', ['-p', 'process.execPath']).stdout}'.trim()).parent.path,
+        File(nodePath).parent.path,
         ...onPath,
       ].join(Platform.isWindows ? ';' : ':'),
       // The gateway listens on this computer only: no firewall to ask.

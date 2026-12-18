@@ -90,8 +90,12 @@ extension AgentHostApi on DshConnection {
   /// Liveness check without asking the host to query installed state or OS login items.
   Future<void> agentHostPing({Duration timeout = const Duration(seconds: 10)}) async {
     final response = await get(_path, query: const {'ping': '1'}, timeout: timeout);
-    if (response.statusCode == 200) return;
     final json = asMapOrEmpty(tryDecodeJson(response.text));
+    if (response.statusCode == 200) {
+      final version = json['version'];
+      if (json['v'] is int && json['v'] == 1 && version is String && version.trim().isNotEmpty) return;
+      throw const DshProtocolException('invalid agent host ping');
+    }
     throw DshHttpException(
       response.statusCode,
       asString(asMapOrEmpty(json['error'])['message']) ?? 'the agent host refused',

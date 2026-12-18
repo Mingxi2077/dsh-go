@@ -49,6 +49,7 @@ class _PairCardState extends ConsumerState<PairCard> {
   Set<String>? _before;
   GatewayDevice? _arrived;
   bool _asked = false;
+  bool _hadCode = false;
 
   @override
   void initState() {
@@ -88,7 +89,7 @@ class _PairCardState extends ConsumerState<PairCard> {
     setState(() {
       _arrived = null;
       _before = null;
-      _asked = false;
+      _hadCode = false;
     });
     _asked = true;
     unawaited(ref.read(thisComputerProvider.notifier).pair());
@@ -121,6 +122,7 @@ class _PairCardState extends ConsumerState<PairCard> {
     ref.listen(thisComputerProvider, _watch);
     final l10n = context.l10n, theme = Theme.of(context), colors = DshColors.of(context);
     final computer = ref.watch(thisComputerProvider), pairing = computer.gateway?.pairing;
+    if (pairing != null) _hadCode = true;
     final now = pairClock();
     final left = pairing?.expires.difference(now);
     final live = left != null && !left.isNegative;
@@ -138,6 +140,8 @@ class _PairCardState extends ConsumerState<PairCard> {
 
     final Widget plate = arrived != null
         ? _Arrived(key: ValueKey(arrived.id), device: arrived, size: widget.size)
+        : pairing == null && _hadCode
+        ? _Plate(key: const ValueKey('expired'), size: widget.size, child: const Icon(Icons.timer_off_outlined))
         : pairing == null
         ? _Waiting(key: const ValueKey('waiting'), size: widget.size)
         : _Code(key: ValueKey(pairing.link), link: pairing.link, size: widget.size, faded: !live);
@@ -169,7 +173,7 @@ class _PairCardState extends ConsumerState<PairCard> {
                   children: [
                     Expanded(
                       child: Text(
-                        pairing == null
+                        !_hadCode
                             ? ''
                             : live
                             ? l10n.desktopPairExpires(_clock(left))
@@ -179,7 +183,7 @@ class _PairCardState extends ConsumerState<PairCard> {
                         ),
                       ),
                     ),
-                    if (pairing != null)
+                    if (_hadCode)
                       TextButton(style: small, onPressed: _again, child: Text(l10n.desktopPairRenew)),
                   ],
                 ),
@@ -295,7 +299,7 @@ class _Arrived extends StatelessWidget {
 }
 
 class _Plate extends StatelessWidget {
-  const _Plate({required this.size, required this.child, this.white = false});
+  const _Plate({super.key, required this.size, required this.child, this.white = false});
 
   final double size;
   final Widget child;

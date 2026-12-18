@@ -118,15 +118,12 @@ class ComputersController extends Notifier<ComputersState> {
   }
 
   Future<void> _persist(List<PairedComputer> computers) async {
-    state = ComputersState(computers: List.unmodifiable(computers), loaded: true);
-    try {
-      await (await SharedPreferences.getInstance()).setString(
-        prefsKey,
-        jsonEncode([for (final each in computers) each.toJson()]),
-      );
-    } catch (_) {
-      // Kept until the app closes.
-    }
+    final saved = await (await SharedPreferences.getInstance()).setString(
+      prefsKey,
+      jsonEncode([for (final each in computers) each.toJson()]),
+    );
+    if (!saved) throw StateError('could not save paired computers');
+    if (ref.mounted) state = ComputersState(computers: List.unmodifiable(computers), loaded: true);
   }
 
   /// This device's key; made the first time it is asked for.
@@ -183,7 +180,7 @@ class ComputersController extends Notifier<ComputersState> {
   Future<GatewaySession> dial(PairedComputer computer) async {
     String? used;
     final session = await (await _dialer()).dial(computer.target, onAddress: (address) => used = address);
-    if (used != null && ref.mounted) unawaited(_seenAt(computer.id, used!));
+    if (used != null && ref.mounted) _seenAt(computer.id, used!).ignore();
     return session;
   }
 

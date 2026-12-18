@@ -338,8 +338,14 @@ DSHAPP url dsh web: http://127.0.0.1:51234/?token=launch-tok
 
     for (final failingPs in [false, true]) {
       test('legacy node-like unrelated process survives (ps fails: $failingPs)', () async {
-        final sleep = Process.runSync('sh', ['-c', 'command -v sleep']).stdout.toString().trim();
-        final alias = Link('${bin.path}/node-unrelated')..createSync(sleep);
+        final alias = File('${bin.path}/node-unrelated')
+          ..writeAsStringSync(r'''#!/bin/sh
+trap 'kill "$child" 2>/dev/null; wait "$child"; exit 0' HUP INT TERM
+sleep "$1" &
+child=$!
+wait "$child"
+''');
+        Process.runSync('chmod', ['+x', alias.path]);
         final other = await Process.start(alias.path, ['30']);
         addTearDown(other.kill);
         if (failingPs) {

@@ -54,7 +54,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   // Elevated firewall helper mode: runs before single-instance locking and
   // Flutter initialization so it never touches APPDATA or opens a window.
-  if (std::optional<int> exit_code = firewall::MaybeRunHelper()) {
+  if (std::optional<int> exit_code = firewall::MaybeRunHelper(GetExecutablePath())) {
     return *exit_code;
   }
 
@@ -102,6 +102,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
+  // window_manager posts WM_QUIT without destroying the HWND. Release Flutter
+  // while its window, channel handlers and COM apartment are still alive.
+  window.Destroy();
   ::CoUninitialize();
   ::CloseHandle(instance_mutex);
   return EXIT_SUCCESS;

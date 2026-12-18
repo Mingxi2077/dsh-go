@@ -1,9 +1,9 @@
 // The desktop window (docs/design/desktop.md): no system title bar, a minimum size, where it
-// was last, and a tray icon that keeps the app, and the host behind it, running when the window
-// is closed. The screens draw their own title bar and use this for what it does:
+// was last, and a tray icon unless the independent host already owns it.
+// The screens draw their own title bar and use this for what it does:
 //
 //   DesktopWindow.instance.dragArea(child: ...)   the bar's empty part moves the window
-//   .minimize() / .toggleMaximize() / .close()    the system buttons; close hides to the tray
+//   .minimize() / .toggleMaximize() / .close()    the system buttons; only a UI-owned tray hides
 //   .isMaximized                                  the maximise button's icon
 //   .onPairRequested                              the tray's 配对手机 (see [consumePairRequest])
 //
@@ -30,6 +30,13 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
 
   static final instance = DesktopWindow._();
 
+  @visibleForTesting
+  static bool reachable(Rect rect, Rect area) {
+    final overlap = area.intersect(rect);
+    final title = area.intersect(Rect.fromLTWH(rect.left, rect.top, rect.width, 40));
+    return overlap.width >= 120 && overlap.height >= 60 && title.height >= 24;
+  }
+
   static const minimumSize = Size(880, 600);
   static const _defaultSize = Size(1180, 760);
   static const _trayIcon = 'desktop/app_icon.ico';
@@ -46,12 +53,13 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   @override
   bool get drawsKeys => true;
 
-  /// Closing the window hides it to the tray (设置). Off, closing quits.
+  /// Only a Flutter-owned tray needs to keep the window in memory.
   final closeToTray = ValueNotifier(true);
 
   final _pairRequests = StreamController<void>.broadcast();
   bool _pairPending = false;
   bool _trayReady = false;
+  Future<void> Function()? _flushDrafts;
   bool _nativeWindowsTray = false;
   bool _quitting = false;
   Timer? _saveBounds;
@@ -81,7 +89,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   }
 
   /// Sets the window up and shows it where it was. Call once, before `runApp`.
-  Future<void> init() async {
+  Future<void> init({bool deferTray = false}) async {
     if (!isDesktop) return;
     final prefs = _prefs = await SharedPreferences.getInstance();
     closeToTray.value = prefs.getBool(_closeToTrayKey) ?? true;
@@ -113,7 +121,17 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
       },
     );
     isMaximized.value = maximized;
-    await _initTray();
+    if (!deferTray) await _initTray();
+  }
+
+  /// Only the process that owns the icon can hide and restore its own window.
+  Future<void> setHostTray(bool hostOwnsTray, {required Future<void> Function() flushDrafts}) async {
+    _flushDrafts = hostOwnsTray ? flushDrafts : null;
+    if (hostOwnsTray) {
+      await _destroyTray();
+    } else if (!_trayReady) {
+      await _initTray();
+    }
   }
 
   Future<void> setCloseToTray(bool value) async {
@@ -147,7 +165,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     }
   }
 
-  /// The close button: to the tray if that is on and there is one, else quit.
+  /// A host-owned tray relaunches the UI; it never needs a hidden window.
   @override
   void close() => unawaited(closeToTray.value && _trayReady ? windowManager.hide() : quit());
 
@@ -161,24 +179,26 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   Future<void> quit() async {
     if (_quitting) return;
     _quitting = true;
+    Future<void> step(Future<void> Function() action) async {
+      try {
+        await action().timeout(const Duration(seconds: 2));
+      } on Object catch (error) {
+        debugPrint('Desktop quit: $error');
+      }
+    }
+
     try {
-      await _saveNow();
-    } on Object {
-      // Saving bounds must never block exiting.
+      for (final action in [_saveNow, ?_flushDrafts, if (_trayReady) _destroyTray]) {
+        await step(action);
+      }
+      windowManager.removeListener(this);
+      await step(() => windowManager.setPreventClose(false));
+      await step(windowManager.destroy);
+      // Give the Win32 message loop a brief turn to unwind WM_QUIT cleanly.
+      if (debugQuitGrace > Duration.zero) await Future<void>.delayed(debugQuitGrace);
+    } finally {
+      debugExit(0);
     }
-    await _destroyTray();
-    windowManager.removeListener(this);
-    try {
-      await windowManager.setPreventClose(false);
-      await windowManager.destroy();
-    } on Object {
-      // Fall through to process exit if the window channel is already gone.
-    }
-    // Give the Win32 message loop a brief turn to unwind WM_QUIT cleanly; fallback for runners that do not exit.
-    if (debugQuitGrace > Duration.zero) {
-      await Future<void>.delayed(debugQuitGrace);
-    }
-    debugExit(0);
   }
 
   Future<Rect?> _storedBounds(SharedPreferences prefs) async {
@@ -192,8 +212,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     final displays = await screenRetriever.getAllDisplays();
     final visible = displays.any((d) {
       final area = (d.visiblePosition ?? Offset.zero) & (d.visibleSize ?? d.size);
-      final overlap = area.intersect(rect);
-      return overlap.width >= 120 && overlap.height >= 60;
+      return reachable(rect, area);
     });
     return visible ? rect : null;
   }
@@ -228,8 +247,8 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
         }
         _windowsChannel.setMethodCallHandler(null);
       } on Object catch (e, s) {
-        _windowsChannel.setMethodCallHandler(null);
-        // No tray (the shell lacks one): closing then quits, as it has nowhere to hide to.
+        // Explorer can accept a later NIM_ADD. Cancel that request if Rust takes ownership.
+        _nativeWindowsTray = e is PlatformException && e.code == 'tray_unavailable';
         debugPrint('Tray unavailable: $e\n$s');
       }
       return;
@@ -249,7 +268,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   }
 
   Future<void> _destroyTray() async {
-    if (!_trayReady) return;
+    if (!_trayReady && !_nativeWindowsTray) return;
     _trayReady = false;
     try {
       if (_nativeWindowsTray) {
@@ -304,6 +323,11 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
 
   void _handleTrayAction(String key) {
     switch (key) {
+      case 'restored':
+        _nativeWindowsTray = true;
+        _trayReady = true;
+      case 'unavailable':
+        _trayReady = false;
       case 'open':
         unawaited(bringForward());
       case 'pair':
@@ -323,6 +347,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     _saveBounds?.cancel();
     _saveBounds = null;
     _prefs = null;
+    _flushDrafts = null;
     _pairPending = false;
     _trayReady = false;
     _nativeWindowsTray = false;

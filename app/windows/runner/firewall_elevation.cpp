@@ -9,32 +9,25 @@ namespace firewall {
 namespace {
 
 constexpr DWORD kProcessTimeoutMs = 30000;
+constexpr DWORD kHelperTimeoutMs = 100000;
 
 bool IsAsciiAlpha(wchar_t ch) {
   return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
 }
 
-bool EndsWithNodeExe(const std::wstring& path) {
-  size_t slash = path.find_last_of(L'\\');
-  if (slash == std::wstring::npos) {
-    return false;
+std::wstring BundledProgramPath(const std::wstring& exe_path,
+                                const wchar_t* relative) {
+  size_t sep = exe_path.find_last_of(L"\\/");
+  if (sep == std::wstring::npos) {
+    return std::wstring();
   }
-  constexpr wchar_t kTarget[] = L"node.exe";
-  constexpr size_t kTargetLen = 8;
-  std::wstring base = path.substr(slash + 1);
-  if (base.size() != kTargetLen) {
-    return false;
-  }
-  for (size_t i = 0; i < kTargetLen; ++i) {
-    wchar_t c = base[i];
-    if (c >= L'A' && c <= L'Z') {
-      c = static_cast<wchar_t>(c - L'A' + L'a');
-    }
-    if (c != kTarget[i]) {
-      return false;
+  std::wstring dir = exe_path.substr(0, sep);
+  for (wchar_t& ch : dir) {
+    if (ch == L'/') {
+      ch = L'\\';
     }
   }
-  return true;
+  return dir + relative;
 }
 
 std::wstring GetSystemNetshPath() {
@@ -86,7 +79,8 @@ bool RunNetshCommand(const std::wstring& netsh_exe,
 
 }  // namespace
 
-PathValidation ValidateNodeProgramPath(const std::wstring& raw_path) {
+PathValidation ValidateHostProgramPath(const std::wstring& raw_path,
+                                       const std::wstring& exe_path) {
   PathValidation out;
   if (raw_path.empty() || raw_path.size() > 32767) {
     out.error_code = "invalid_program";
@@ -136,31 +130,36 @@ PathValidation ValidateNodeProgramPath(const std::wstring& raw_path) {
   }
   canonical.resize(written);
 
-  if (canonical.size() < 4 || !IsAsciiAlpha(canonical[0]) ||
-      canonical[1] != L':' || canonical[2] != L'\\' ||
-      !EndsWithNodeExe(canonical)) {
-    out.error_code = "invalid_program";
-    out.error_message = "program path must point to node.exe";
+  // GetFullPathNameW collapses traversal. Only accept an exact bundle path
+  // before and after normalization, and never follow a junction or symlink.
+  const auto rust = BundledProgramPath(exe_path, L"\\data\\host\\dsh-agent-host.exe");
+  for (const auto& allowed : {DefaultBundledNodePath(exe_path), rust}) {
+    if (cleaned != canonical ||
+        ::CompareStringOrdinal(canonical.c_str(), -1, allowed.c_str(), -1,
+                               TRUE) != CSTR_EQUAL) {
+      continue;
+    }
+    for (size_t end = allowed.find(L'\\', 3);;
+         end = allowed.find(L'\\', end + 1)) {
+      DWORD attrs = ::GetFileAttributesW(allowed.substr(0, end).c_str());
+      if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        out.error_code = "invalid_program";
+        out.error_message = "host path contains a reparse point";
+        return out;
+      }
+      if (end == std::wstring::npos) break;
+    }
+    out.ok = true;
+    out.normalized = allowed;
     return out;
   }
-
-  out.ok = true;
-  out.normalized = std::move(canonical);
+  out.error_code = "invalid_program";
+  out.error_message = "program must be a bundled host";
   return out;
 }
 
 std::wstring DefaultBundledNodePath(const std::wstring& exe_path) {
-  size_t sep = exe_path.find_last_of(L"\\/");
-  if (sep == std::wstring::npos) {
-    return std::wstring();
-  }
-  std::wstring dir = exe_path.substr(0, sep);
-  for (wchar_t& ch : dir) {
-    if (ch == L'/') {
-      ch = L'\\';
-    }
-  }
-  return dir + L"\\data\\node\\node.exe";
+  return BundledProgramPath(exe_path, L"\\data\\node\\node.exe");
 }
 
 std::wstring QuoteWin32Arg(const std::wstring& arg) {
@@ -216,10 +215,10 @@ std::vector<std::wstring> BuildNetshCommandLines(
 bool IsRegularFile(const std::wstring& path) {
   DWORD attrs = ::GetFileAttributesW(path.c_str());
   return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+         (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
 }
 
-std::optional<int> MaybeRunHelper() {
+std::optional<int> MaybeRunHelper(const std::wstring& exe_path) {
   int argc = 0;
   wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
   if (argv == nullptr) {
@@ -239,7 +238,7 @@ std::optional<int> MaybeRunHelper() {
     return kHelperExitInvalidArgs;
   }
 
-  PathValidation checked = ValidateNodeProgramPath(raw_program);
+  PathValidation checked = ValidateHostProgramPath(raw_program, exe_path);
   if (!checked.ok) {
     return kHelperExitInvalidArgs;
   }
@@ -311,7 +310,7 @@ ElevationResult LaunchElevatedUpdate(HWND parent_hwnd,
     return result;
   }
 
-  DWORD wait = ::WaitForSingleObject(sei.hProcess, kProcessTimeoutMs);
+  DWORD wait = ::WaitForSingleObject(sei.hProcess, kHelperTimeoutMs);
   DWORD exit_code = 1;
   bool got_exit = (wait == WAIT_OBJECT_0) &&
                   (::GetExitCodeProcess(sei.hProcess, &exit_code) != FALSE);
@@ -346,7 +345,7 @@ ElevationResult LaunchElevatedUpdate(HWND parent_hwnd,
   if (exit_code == static_cast<DWORD>(kHelperExitNotFound)) {
     result.status = ElevationStatus::kNotFound;
     result.code = "not_found";
-    result.message = "node.exe not found";
+    result.message = "host executable not found";
     return result;
   }
   result.status = ElevationStatus::kFailed;

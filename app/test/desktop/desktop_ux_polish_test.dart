@@ -11,6 +11,7 @@ import 'dart:async';
 import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/desktop/this_computer.dart';
 import 'package:dsh_app/desktop/ui/desktop_bits.dart';
+import 'package:dsh_app/desktop/ui/desktop_shortcuts.dart';
 import 'package:dsh_app/desktop/ui/desktop_title_bar.dart';
 import 'package:dsh_app/desktop/ui/devices_page.dart';
 import 'package:dsh_app/desktop/ui/right_click.dart';
@@ -143,6 +144,48 @@ void main() {
   tearDown(thawClocks);
 
   group('IME & composer keyboard safety', () {
+    testWidgets('global chat and section keys wait for the IME to finish', (tester) async {
+      useDesktop(tester, const Size(1180, 760));
+      final input = TextEditingController();
+      addTearDown(input.dispose);
+      final calls = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DesktopShortcuts(
+              onSearch: () {},
+              onNewChat: () => calls.add('new'),
+              onSection: (_) => calls.add('section'),
+              onFold: () {},
+              onSettings: () {},
+              onBack: () {},
+              child: TextField(controller: input),
+            ),
+          ),
+        ),
+      );
+      await tester.showKeyboard(find.byType(TextField));
+      input.value = const TextEditingValue(
+        text: 'ni',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange(start: 0, end: 2),
+      );
+      await tester.pump();
+      Future<void> shortcuts() async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+        await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+
+      await shortcuts();
+      expect(calls, isEmpty);
+      input.clearComposing();
+      await tester.pump();
+      await shortcuts();
+      expect(calls, ['new', 'section']);
+    });
+
     testWidgets('desktopNewLine supports Shift+Enter and Shift+NumpadEnter while ignoring active IME composition', (
       tester,
     ) async {
@@ -860,6 +903,25 @@ void main() {
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
       expect(find.text('工作室电脑'), findsOneWidget);
+    });
+
+    testWidgets('a gateway clearing an expired code still lets the user renew it', (tester) async {
+      useDesktop(tester, const Size(1180, 760));
+      final fake = FakeComputer(
+        ThisComputer(
+          phase: ThisComputerPhase.ready,
+          gateway: sampleGateway(pairing: samplePairing()),
+        ),
+      );
+      await tester.pumpWidget(devicesHarness(fake));
+      await _settle(tester);
+      await fake.cancelPairing();
+      await _settle(tester);
+      expect(find.text('已失效'), findsOneWidget);
+      await tester.tap(find.text('换一个').hitTestable());
+      await _settle(tester);
+      expect(fake.calls, ['pair']);
+      expect(find.byTooltip('复制链接').hitTestable(), findsOneWidget);
     });
 
     testWidgets('PairCard shows copied confirmation badge and ignores hits when expired', (tester) async {

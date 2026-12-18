@@ -4,6 +4,7 @@
 @Timeout(Duration(minutes: 3))
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -20,6 +21,26 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../remote/support/agent_host_sources.dart';
 import 'support/real_host.dart';
+
+class _RestartingHost extends LocalHost {
+  _RestartingHost(Directory home, this.up)
+    : super(
+        place: LocalHostPlace(home: home),
+        loadPackage: () => throw StateError('unused'),
+      );
+
+  final AgentHostPlace up;
+  final failed = Completer<AgentHostPlace>();
+  final resumed = Completer<AgentHostPlace>();
+  var attempts = 0;
+
+  @override
+  Future<AgentHostPlace> ensure({bool reconnect = false}) async => switch (++attempts) {
+    1 => up,
+    2 => failed.future,
+    _ => resumed.future,
+  };
+}
 
 void main() {
   final skip = missingForRealHost();
@@ -42,6 +63,84 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 250));
       }
     }
+  }
+
+  test('all place waiters survive a failed attempt after the gateway watch ends', () async {
+    addTearDown(() => home.deleteSync());
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final host = _RestartingHost(home, AgentHostPlace(port: server.port, token: 'test'));
+    late HttpResponse watch;
+    server.listen((request) async {
+      watch = request.response..bufferOutput = false;
+      watch.write('data: {"id":"a","name":"desk"}\n\n');
+      await watch.flush();
+    });
+    final container = ProviderContainer(
+      overrides: [
+        localHostProvider.overrideWithValue(host),
+        localComputerRetryProvider.overrideWithValue(Duration.zero),
+      ],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(localComputerProvider.notifier);
+    await _until(() => container.read(localComputerProvider).phase == ThisComputerPhase.ready);
+    await watch.close();
+    await _until(() => host.attempts == 2);
+    expect(container.read(localComputerProvider).phase, ThisComputerPhase.starting);
+    expect(container.read(localComputerProvider).gateway, isNull);
+    final first = controller.place();
+    host.failed.completeError(const SocketException('restarting'));
+    await _until(() => host.attempts == 3);
+    final second = controller.place();
+    expect(second, same(first));
+    host.resumed.complete(host.up);
+    expect(await Future.wait([first, second]).timeout(const Duration(seconds: 2)), [host.up, host.up]);
+    await _until(() => container.read(localComputerProvider).phase == ThisComputerPhase.ready);
+    expect((await controller.allowFirewall()).outcome, WindowsFirewallOutcome.unavailable);
+  });
+
+  test('Windows Node cold start preserves a Chinese executable path', () async {
+    final dir = Directory('${home.path}\\中文目录')..createSync();
+    final node = File(RealHost.nodePath).copySync('${dir.path}\\node.exe');
+    final host = LocalHost(
+      place: LocalHostPlace(home: home, bundledNode: node.path, environment: RealHost.placeIn(home).environment),
+      loadPackage: () async => AgentHostPackage(id: '2.0.0+1', files: agentHostSources()),
+    );
+    addTearDown(() => discard(host));
+    final started = await host.ensure();
+    expect(host.program, node.path);
+    final connection = started.connection(Uri(scheme: 'http', host: '127.0.0.1', port: started.port));
+    addTearDown(connection.close);
+    await connection.agentHostPing();
+  }, skip: !Platform.isWindows || skip != null);
+
+  for (final missing in ['versions/old/bin/dsh-go-agents.js', 'run.mjs']) {
+    test('a cold start repairs missing $missing even at the current version', () async {
+      final place = RealHost.placeIn(home);
+      final root = '${place.root.path}/host';
+      Directory('$root/versions/old/bin').createSync(recursive: true);
+      File('$root/state.json').writeAsStringSync(
+        jsonEncode({
+          'current': {'id': '2.0.0+1', 'hash': 'old'},
+        }),
+      );
+      for (final file in ['versions/old/bin/dsh-go-agents.js', 'run.mjs']) {
+        if (file != missing) File('$root/$file').createSync();
+      }
+      final host = LocalHost(
+        place: place,
+        packageId: '2.0.0+1',
+        loadPackage: () async => AgentHostPackage(id: '2.0.0+1', files: agentHostSources()),
+      );
+      addTearDown(() => discard(host));
+      await host.ensure();
+      final installed = AgentHostInstalled.parse(File('$root/state.json').readAsStringSync())!;
+      expect(File('$root/versions/${installed.hash}/bin/dsh-go-agents.js').existsSync(), isTrue);
+      expect(File('$root/run.mjs').existsSync(), isTrue);
+      expect(host.program, RealHost.nodePath);
+      expect(place.root.listSync().where((f) => f.path.contains('incoming-')), isEmpty);
+    }, skip: skip);
   }
 
   test('installs and starts the host, and finds it running the next time', () async {

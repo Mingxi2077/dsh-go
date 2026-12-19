@@ -24,8 +24,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/adaptive_layout_state.dart';
 import '../../state/agent_backend_state.dart';
+import '../../state/hosts_state.dart' show activeHostProvider;
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../ui/chat/chat_chrome.dart' show ChatViewport;
+import '../../ui/common/computer_dsh.dart';
 import '../../ui/features/all_features_page.dart';
 import '../../ui/hive/hive_front.dart';
 import '../../ui/hive/hive_page.dart';
@@ -81,6 +83,12 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   @override
   void initState() {
     super.initState();
+    // Restoring the last session does not advance the explicit selection revision.
+    ref.listenManual(currentSessionProvider, (_, id) {
+      if (id != null && ref.read(currentSessionProvider.notifier).selectionRevision > 0) {
+        unawaited(requireComputerDsh(context));
+      }
+    });
     _lifecycle = AppLifecycleListener(
       onResume: () {
         if (mounted) unawaited(ref.read(agentBackendsScanProvider.notifier).maybeRefresh());
@@ -139,13 +147,14 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   }
 
   /// The conversation in front, without the pages over it.
-  void _showChat() {
+  void _showChat({bool signInAgent = false}) {
+    if (!signInAgent && ref.read(agentBackendChoiceProvider) == null) unawaited(requireComputerDsh(context));
     ref.read(desktopSectionProvider.notifier).show(DesktopSection.chat);
     _navigators[DesktopSection.chat]!.currentState?.popUntil((route) => route.isFirst);
   }
 
   void _signInAgent(String backendId) {
-    _showChat();
+    _showChat(signInAgent: true);
     unawaited(_navigators[DesktopSection.chat]!.currentState?.push(AgentSignInPage.route(backendId, choose: true)));
   }
 
@@ -158,18 +167,19 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
     _showChat();
   }
 
-  Future<void> _search() async {
+  Future<void> _search({bool archivedOnly = false}) async {
     ref.read(desktopSectionProvider.notifier).show(DesktopSection.chat);
     if (_searching) return;
     final navigator = _navigators[DesktopSection.chat]!.currentState;
     if (navigator == null) return;
     _searching = true;
     try {
-      final id = await showSessionSearch(navigator.context);
-      if (id == null || !mounted) return;
+      final host = ref.read(activeHostProvider);
+      final id = await showSessionSearch(navigator.context, archivedOnly: archivedOnly);
+      if (id == null || !mounted || ref.read(activeHostProvider) != host) return;
       if (ref.read(agentBackendChoiceProvider) != null) {
         await ref.read(agentBackendChoiceProvider.notifier).select(null);
-        if (!mounted) return;
+        if (!mounted || ref.read(activeHostProvider) != host) return;
       }
       ref.read(currentSessionProvider.notifier).select(id);
       _showChat();
@@ -333,6 +343,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
           onFeatures: _openFeatures,
           onSettings: _openSettings,
           onManageWorkspaces: () => push(const WorkspacesPage()),
+          onArchived: () => unawaited(_search(archivedOnly: true)),
           onAgentSignIn: _signInAgent,
           onUpdate: () => unawaited(showUpdateSheet(context)),
         ),

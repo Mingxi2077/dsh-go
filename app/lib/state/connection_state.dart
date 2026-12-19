@@ -283,36 +283,20 @@ final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, h
           road: road,
           name: ref.read(hostNameProvider(host)) ?? '',
           kicks: ref.read(networkKicksProvider),
-          autoStartDsh: ref.read(agentBackendChoiceProvider) == null,
+          autoStartDsh: false,
           shouldStartDsh: () => ref.read(agentBackendChoiceProvider) == null,
         );
-        void maybeStartDsh({required bool onlyIfSkipped}) {
-          if (ref.read(agentBackendChoiceProvider) == null &&
-              link.status.isConnected &&
-              !link.hasDsh &&
-              (!onlyIfSkipped || link.dshStartSkipped)) {
-            unawaited(link.useDsh().catchError((_) {}));
-          }
-        }
-
-        ref.listen(agentBackendChoiceProvider, (_, next) {
-          if (next == null) maybeStartDsh(onlyIfSkipped: false);
-        });
-        final dshStartSub = link.statuses.listen((status) {
-          if (status.isConnected) maybeStartDsh(onlyIfSkipped: true);
-        });
         _observeRemoteLink(ref, link, host.kind);
-        ref.onDispose(() {
-          unawaited(dshStartSub.cancel());
-          unawaited(link.close());
-        });
+        ref.onDispose(() => unawaited(link.close()));
         return link;
       }
       final computerKey = ref.read(computersProvider).byId(host.id)?.key ?? '';
       final primary = ComputerLink(
         road: road,
         name: ref.read(hostNameProvider(host)) ?? '',
+        autoStartDsh: false,
         retryFirstOpen: false,
+        shouldStartDsh: () => ref.read(activeHostProvider) == host,
         backoff: Backoff(maxAttempts: 1),
       );
       final link = UnifiedComputerLink(
@@ -441,6 +425,38 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
   };
 });
 
+// The write boundary must outlive a client replacement or a connection rebuild.
+final desktopKeySyncProvider = Provider(DesktopKeySync.new);
+
+class DesktopKeySync {
+  DesktopKeySync(this._ref);
+
+  final Ref _ref;
+  Future<void> _writes = Future.value();
+  Future<void>? _clearing;
+
+  Future<void> push(DshClient client) {
+    if (_clearing != null) return Future.value();
+    return _writes = _writes.then((_) async {
+      if (!_ref.mounted || _clearing != null) return;
+      final key = _ref.read(settingsProvider).apiKey;
+      if (key.isEmpty) return;
+      try {
+        await client.setProviderKey(key);
+      } catch (_) {
+        // Rejected when the launch environment already provides the key; harmless.
+      }
+    });
+  }
+
+  Future<void> clear(ComputerLink link) => _clearing ??= _writes
+      .then((_) async {
+        await link.clearRunningProviderKey();
+        await _ref.read(settingsProvider.notifier).setApiKey('');
+      })
+      .whenComplete(() => _clearing = null);
+}
+
 /// Connection to a remote host, following its link through reconnects.
 class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
   RemoteConnectionController(this.host);
@@ -470,26 +486,16 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
       },
     );
 
-    Future<void> pushKey(DshClient client, String key) async {
-      try {
-        await client.setProviderKey(key);
-      } catch (_) {
-        // Rejected when the launch environment already provides the key; harmless.
-      }
-    }
-
-    if (host.isThisComputer) {
+    final keys = host.isThisComputer ? r.read(desktopKeySyncProvider) : null;
+    if (keys != null) {
       // Keep this computer's DSH credential store in sync with the API key saved
       // in the app, matching LocalConnectionController without touching remote hosts.
       r.listen(settingsProvider.select((s) => s.apiKey), (prev, next) {
         if (next == prev || state.hasError) return;
         final current = state.value;
         if (current == null || !current.hasDsh) return;
-        if (next.isNotEmpty) {
-          unawaited(pushKey(current.client, next));
-        } else if (prev != null && prev.isNotEmpty) {
-          unawaited(current.client.clearProviderKey().catchError((_) {}));
-        }
+        // Unset is awaited by the explicit clear action before local storage changes.
+        if (next.isNotEmpty) unawaited(keys.push(current.client));
       });
     }
 
@@ -519,10 +525,7 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     final clients = link.clients.listen((client) {
       final connection = wrap(client);
       state = AsyncData(connection);
-      if (host.isThisComputer && connection.hasDsh) {
-        final apiKey = r.read(settingsProvider).apiKey;
-        if (apiKey.isNotEmpty) unawaited(pushKey(client, apiKey));
-      }
+      if (keys != null && connection.hasDsh) unawaited(keys.push(client));
     });
     // Agents on a computer have a host of their own, as long as this connection is kept.
     if (link is SshHostLink) r.listen(agentHostProvider(host), (_, _) {});
@@ -537,12 +540,9 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     });
     final connection = wrap(await link.open());
     if (!r.mounted) return null;
-    if (host.isThisComputer && connection.hasDsh) {
-      final apiKey = r.read(settingsProvider).apiKey;
-      if (apiKey.isNotEmpty) {
-        await pushKey(connection.client, apiKey);
-        if (!r.mounted) return null;
-      }
+    if (keys != null && connection.hasDsh) {
+      await keys.push(connection.client);
+      if (!r.mounted) return null;
     }
     return connection;
   }

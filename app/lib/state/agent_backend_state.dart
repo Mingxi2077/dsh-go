@@ -10,6 +10,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../desktop/dsh_presence.dart';
 import '../l10n/l10n.dart';
+import '../remote/computer/computer_link.dart';
+import '../remote/computer/unified_computer_link.dart';
 import '../share_code/image_shrink.dart';
 import 'agent_backends_scan_state.dart';
 import 'agent_known_state.dart';
@@ -262,6 +264,17 @@ final activeHostHasNativeDshProvider = Provider<bool>((ref) {
       if (connHasDsh == true) return true;
     }
     return hostHasNativeDsh(connectionHasDsh: ref.watch(dshPresenceProvider).value?.installed);
+  }
+  if (host.kind == HostKind.computer) {
+    final connection = ref.watch(activeConnectionProvider).value;
+    if (connection == null || connection.hasDsh) return true;
+    final link = ref.watch(hostLinkProvider(host));
+    final computer = switch (link) {
+      ComputerLink() => link,
+      UnifiedComputerLink() => link.activeComputerLink,
+      _ => null,
+    };
+    return computer != null && (computer.dshInstalled || computer.dshRunning);
   }
   return hostHasNativeDsh(
     connectionHasDsh: ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh)),

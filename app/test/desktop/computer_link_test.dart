@@ -4,12 +4,23 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/remote/computer/computer_link.dart';
+import 'package:dsh_app/remote/computer/unified_computer_link.dart';
 import 'package:dsh_app/remote/computer/computer_road.dart';
 import 'package:dsh_app/remote/link_status.dart';
+import 'package:dsh_app/state/agent_backend_state.dart';
+import 'package:dsh_app/state/agent_known_state.dart';
+import 'package:dsh_app/state/computers_state.dart';
+import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/hive_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_remote/dsh_remote.dart' show GatewayException;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// The routes of a computer's host that the link uses.
 class _Host {
@@ -18,8 +29,10 @@ class _Host {
   final HttpServer server;
   Map<String, Object?> dsh = {'v': 1, 'installed': false};
   Map<String, Object?> started = {'v': 1, 'installed': true, 'running': true, 'port': 4000, 'token': 'dsh-token'};
+  int installs = 0;
   int hostAnswers = 200;
   int dshMuxStatus = 404;
+  Completer<void>? blockDshProbe;
   Completer<void>? blockDshStart;
   bool dropDshStartSocket = false;
   final seen = <String>[];
@@ -30,7 +43,7 @@ class _Host {
     host.server.listen((request) async {
       final path = request.uri.path;
       host.seen.add('${request.method} $path');
-      await request.drain<void>();
+      final payload = await utf8.decoder.bind(request).join();
       Object? body;
       var status = 200;
       if (path == '/dsh-go/v1/agent-host') {
@@ -38,6 +51,7 @@ class _Host {
         body = {'v': 1, 'version': '2.1.0', 'build': 'abc'};
       } else if (path == '/dsh-go/v1/dsh') {
         if (request.method == 'POST') {
+          if (jsonDecode(payload)['action'] == 'install') host.installs++;
           if (!host.dshStartEntered.isCompleted) host.dshStartEntered.complete();
           if (host.dropDshStartSocket) {
             final socket = await request.response.detachSocket(writeHeaders: false);
@@ -48,6 +62,7 @@ class _Host {
           host.dsh = host.started;
         }
         body = host.dsh;
+        if (request.method == 'GET') await host.blockDshProbe?.future;
       } else {
         status = host.dshMuxStatus;
         if (status == 401) host.dshMuxStatus = 404;
@@ -64,8 +79,8 @@ class _Host {
   Uri get uri => Uri(scheme: 'http', host: '127.0.0.1', port: server.port);
 }
 
-class _Road implements ComputerRoad {
-  _Road(this.host);
+class _Road extends GatewayRoad {
+  _Road(this.host) : super(() => throw StateError('unused'));
 
   final _Host host;
   final failures = <Object>[];
@@ -73,9 +88,6 @@ class _Road implements ComputerRoad {
   var agentDrops = 0;
   var dshDrops = 0;
   var closed = false;
-
-  @override
-  void Function(GatewayException reason)? onBroken;
 
   @override
   Future<AgentsAddress> connectAgents() async {
@@ -100,7 +112,26 @@ class _Road implements ComputerRoad {
   Future<void> close() async => closed = true;
 }
 
+class _Paired extends ComputersController {
+  @override
+  ComputersState build() => const ComputersState(
+    loaded: true,
+    computers: [PairedComputer(id: 'desk', name: 'Desk', key: 'test')],
+  );
+}
+
+class _ThisHost extends ActiveHostController {
+  @override
+  HostRef build() => HostRef.thisComputer;
+}
+
+class _Across extends SettingsController {
+  @override
+  AppSettings build() => const AppSettings(loaded: true, hiveAcross: true);
+}
+
 void main() {
+  const paired = HostRef.computer('desk');
   late _Host host;
   late _Road road;
   final clients = <String>[];
@@ -148,6 +179,163 @@ void main() {
     await host.server.close(force: true);
   });
 
+  test('default local connection and paired Hive observation are both passive', () async {
+    host.dsh = {'v': 1, 'installed': true};
+    SharedPreferences.setMockInitialValues({});
+    debugDesktop = true;
+    addTearDown(() => debugDesktop = false);
+    final container = ProviderContainer(
+      overrides: [
+        settingsProvider.overrideWith(_Across.new),
+        activeHostProvider.overrideWith(_ThisHost.new),
+        defaultHostProvider.overrideWithValue(HostRef.thisComputer),
+        computersProvider.overrideWith(_Paired.new),
+        networkKicksProvider.overrideWithValue(const Stream.empty()),
+        computerRoadProvider(HostRef.thisComputer).overrideWithValue(_Road(host)),
+        computerRoadProvider(paired).overrideWithValue(road),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(hiveSourcesProvider, (_, _) {});
+    await _until(() => road.connects == 1);
+    for (final target in [HostRef.thisComputer, paired]) {
+      final connection = await container.read(remoteConnectionProvider(target).future);
+      expect(connection!.hasDsh, isFalse);
+      expect(await connection.client.agentHost!(), isNotNull);
+    }
+    final link = (container.read(hostLinkProvider(paired)) as UnifiedComputerLink).primary;
+    expect(link.shouldStartDsh!(), isFalse);
+    await expectLater(link.useDsh(), throwsA(isA<DshClosedException>()));
+    container.read(activeHostProvider.notifier).select(paired);
+    expect(link.shouldStartDsh!(), isTrue);
+    expect(host.seen.where((s) => s == 'POST /dsh-go/v1/dsh'), isEmpty);
+    // The stand-in serves the agent API only: Web login is expected to fail.
+    await expectLater(link.useDsh(), throwsA(isA<HostLinkError>()));
+    expect(host.seen.where((s) => s == 'POST /dsh-go/v1/dsh'), hasLength(1));
+    expect(link.agents, isNotNull);
+  });
+
+  ProviderContainer watchPairedDsh() {
+    SharedPreferences.setMockInitialValues({});
+    final container = ProviderContainer(
+      overrides: [
+        activeHostProvider.overrideWith(_ThisHost.new),
+        computersProvider.overrideWith(_Paired.new),
+        networkKicksProvider.overrideWithValue(const Stream.empty()),
+        computerRoadProvider(paired).overrideWithValue(road),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(activeHostProvider.notifier).select(paired);
+    container.listen(activeHostHasNativeDshProvider, (_, _) {});
+    return container;
+  }
+
+  test('paired computer with stopped Web keeps the native DSH selector over acp:dsh', () async {
+    host.dsh = {'v': 1, 'installed': true};
+    final container = watchPairedDsh();
+    final connection = await container.read(remoteConnectionProvider(paired).future);
+    expect(connection!.hasDsh, isFalse);
+    final native = container.read(activeHostHasNativeDshProvider);
+    expect(native, isTrue);
+    final options = resolveAgentEngineOptions(
+      known: const [
+        KnownAgent(id: 'acp:dsh', label: 'DSH'),
+        KnownAgent(id: 'claude', label: 'Claude'),
+      ],
+      dshLabel: 'DSH',
+      hasNativeDsh: native,
+    );
+    expect(options.map((option) => option.backendId), [null, 'claude']);
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+  });
+
+  test('passive reconnect refreshes native DSH on the same agents-only client', () async {
+    final container = watchPairedDsh();
+    final connection = await container.read(remoteConnectionProvider(paired).future);
+    final link = (container.read(hostLinkProvider(paired)) as UnifiedComputerLink).primary;
+    expect(container.read(activeHostHasNativeDshProvider), isFalse);
+
+    host.dsh = {'v': 1, 'installed': true};
+    final reconnected = link.statuses.firstWhere((s) => s.isConnected);
+    road.onBroken!(const GatewayException('closed'));
+    link.kick();
+    await reconnected;
+    expect(link.currentClient, same(connection!.client));
+    expect(link.dshInstalled, isTrue);
+    expect(link.dshRunning, isFalse);
+    expect(container.read(activeHostHasNativeDshProvider), isTrue);
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+  });
+
+  test('a late passive probe cannot undo a synced DSH install', () async {
+    final gate = host.blockDshProbe = Completer<void>();
+    final l = link(autoStartDsh: false);
+    final opening = l.open();
+    await _until(() => host.seen.contains('GET /dsh-go/v1/dsh'));
+    l.syncDshPresence(const DshOnComputer(installed: true));
+    gate.complete();
+    await opening;
+    expect(l.dshInstalled, isTrue);
+    expect(l.dshRunning, isFalse);
+    expect(l.dshStartSkipped, isTrue);
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+  });
+
+  test('first demand joins the opening link and concurrent starts share one POST', () async {
+    host.dsh = {'v': 1, 'installed': true};
+    final l = link(autoStartDsh: false);
+    await Future.wait([l.open(), l.useDsh(), l.useDsh()]);
+    expect(l.hasDsh, isTrue);
+    expect(road.connects, 1);
+    expect(host.seen.where((s) => s == 'POST /dsh-go/v1/dsh'), hasLength(1));
+  });
+
+  test('running outside PATH is reused both on open and after a passive probe', () async {
+    host.dsh = {...host.started, 'installed': false};
+    final l = link(autoStartDsh: false);
+    await l.open();
+    expect(l.hasDsh, isTrue);
+    host.dsh = {'v': 1, 'installed': true};
+    final other = link(autoStartDsh: false);
+    await other.open();
+    host.dsh = {...host.started, 'installed': false};
+    await other.useDsh();
+    expect(other.hasDsh, isTrue);
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+  });
+
+  test('running without an endpoint is neither ready nor a request to start', () async {
+    host.dsh = {'v': 1, 'installed': true, 'running': true};
+    final l = link();
+    await l.open();
+    expect(l.hasDsh, isFalse);
+    expect(l.dshStartSkipped, isFalse);
+    await expectLater(l.useDsh(), throwsA(isA<DshProtocolException>()));
+    expect(l.agents, isNotNull);
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+  });
+
+  test('clearing a key never starts Web and refuses an unreachable running endpoint', () async {
+    host.dsh = {'v': 1, 'installed': true};
+    final l = link(autoStartDsh: false);
+    await l.open();
+    await l.clearRunningProviderKey();
+    host.dsh = {'v': 1, 'running': true};
+    await expectLater(l.clearRunningProviderKey(), throwsA(isA<DshProtocolException>()));
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+    expect(l.agents, isNotNull);
+  });
+
+  test('unsuccessful start does not repeat the POST or break the agent connection', () async {
+    host.dsh = host.started = {'v': 1, 'installed': true};
+    final l = link(autoStartDsh: false);
+    final agents = await l.open();
+    await expectLater(l.useDsh(), throwsStateError);
+    expect(l.currentClient, same(agents));
+    expect(host.seen.where((s) => s.startsWith('POST')), hasLength(1));
+  });
+
   test('a computer without DSH is connected for its agents and says it has none', () async {
     final l = link();
     final client = await l.open();
@@ -188,6 +376,20 @@ void main() {
     expect(l.hasDsh, isTrue);
     expect(await replaced, same(l.currentClient));
   });
+
+  for (final upgrading in [false, true]) {
+    test('three install clicks share one request (upgrade probe: $upgrading)', () async {
+      final l = link();
+      await l.open();
+      final probe = upgrading ? l.useDsh() : null;
+      final installs = List.generate(3, (_) => l.useDsh(install: true));
+      await Future.wait([?probe, ...installs]);
+      expect(host.installs, 1);
+      expect(installs[1], same(installs.first));
+      expect(installs[2], same(installs.first));
+      expect(l.hasDsh, isTrue);
+    });
+  }
 
   test('installing first when it is not there', () async {
     final l = link();
@@ -267,7 +469,7 @@ void main() {
     expect(road.agentDrops, 0);
   });
 
-  test('stopped DSH restarts alone without dropping healthy agents', () async {
+  test('stopped DSH stays stopped after mux loss until explicit demand', () async {
     host.dsh = host.started;
     final l = link();
     final original = await l.open();
@@ -278,6 +480,9 @@ void main() {
     original.mux.ready().ignore();
     final next = await replaced.timeout(const Duration(seconds: 5));
     expect(next, isNot(same(original)));
+    expect(l.hasDsh, isFalse);
+    expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
+    await l.useDsh();
     expect(l.hasDsh, isTrue);
     expect(l.status.isConnected, isTrue);
     expect(l.agents, same(agentsBefore));
@@ -285,6 +490,19 @@ void main() {
     expect(road.agentDrops, 0);
     expect(road.dshDrops, greaterThan(0));
     expect(clients.last, 'dsh-token-2 127.0.0.1:4001');
+  });
+
+  test('a previously running Web stays stopped across a road reconnect', () async {
+    host.dsh = host.started;
+    final l = link(autoStartDsh: false, shouldStartDsh: () => true);
+    await l.open();
+    host.dsh = {'v': 1, 'installed': true};
+    final reconnected = l.statuses.firstWhere((s) => s.isConnected);
+    road.onBroken!(const GatewayException('closed'));
+    await reconnected;
+    expect(l.hasDsh, isFalse);
+    expect(l.dshStartSkipped, isTrue);
+    expect(host.seen.where((s) => s == 'POST /dsh-go/v1/dsh'), isEmpty);
   });
 
   test('unauthorized DSH mux re-logs in alone without dropping healthy agents', () async {
@@ -429,20 +647,18 @@ void main() {
     expect(host.seen.where((s) => s.startsWith('POST')), isEmpty);
   });
 
-  test('shouldStartDsh predicate starts DSH when flipped to true before reconnect or connect completes', () async {
-    host.dsh = {'v': 1, 'installed': true, 'running': false};
-    var wantDsh = false;
-    final l = link(retryFirstOpen: false, autoStartDsh: false, shouldStartDsh: () => wantDsh);
-    await l.open();
+  test('selecting a paired host during its passive open is not itself Web demand', () async {
+    host.dsh = {'v': 1, 'installed': true};
+    var selected = false;
+    final l = link(autoStartDsh: false, shouldStartDsh: () => selected);
+    final opening = l.open();
+    selected = true;
+    await opening;
     expect(l.hasDsh, isFalse);
-
-    wantDsh = true;
-    final phases = <HostLinkPhase>[];
-    l.statuses.listen((s) => phases.add(s.phase));
-    road.onBroken!(const GatewayException('closed'));
-    await _until(() => phases.contains(HostLinkPhase.reconnecting) && l.status.isConnected);
+    expect(host.seen.where((s) => s == 'POST /dsh-go/v1/dsh'), isEmpty);
+    await l.useDsh();
     expect(l.hasDsh, isTrue);
-    expect(host.seen, contains('POST /dsh-go/v1/dsh'));
+    expect(host.seen.where((s) => s == 'POST /dsh-go/v1/dsh'), hasLength(1));
   });
 
   test('useDsh re-probes and starts DSH even when initial dshInstalled was false', () async {

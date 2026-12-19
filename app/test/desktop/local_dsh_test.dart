@@ -10,8 +10,11 @@ import 'dart:io';
 import 'package:dsh_app/desktop/dsh_presence.dart';
 import 'package:dsh_app/desktop/local_computer.dart';
 import 'package:dsh_app/desktop/this_computer.dart';
+import 'package:dsh_app/remote/computer/computer_link.dart';
 import 'package:dsh_app/remote/ssh/agent_host_package.dart';
 import 'package:dsh_app/state/agent_host_state.dart';
+import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -60,6 +63,15 @@ void _installFakeDsh(Directory folder, {String script = _fake}) {
 }
 
 void main() {
+  test('presence distinguishes absent, idle, usable outside PATH and missing endpoint', () {
+    final absent = DshPresence.fromJson({});
+    final idle = DshPresence.fromJson({'installed': true});
+    final live = DshPresence.fromJson({'running': true, 'port': 4000, 'token': 'test'});
+    final broken = DshPresence.fromJson({'installed': true, 'running': true});
+    expect([absent, idle, live, broken].map((p) => p.ready), [false, true, true, false]);
+    expect([absent, idle, live, broken].map((p) => p.usable), [false, false, true, false]);
+  });
+
   test('the firewall of this computer can be read without asking for anything', () async {
     final result = await Process.run('node', [
       '--input-type=module',
@@ -118,6 +130,27 @@ void main() {
     });
     return container;
   }
+
+  test('the real local host leaves an installed Web idle until concurrent demand', () async {
+    final bin = Directory('${home.path}/bin');
+    _installFakeDsh(bin);
+    final container = open(RealHost.placeIn(home, onPath: [bin.path]));
+    final road = container.listen(computerRoadProvider(HostRef.thisComputer), (_, _) {});
+    // The test executable implements the login redirect but not the events socket.
+    final link = ComputerLink(
+      road: road.read()!,
+      autoStartDsh: false,
+      connectClient: ({required baseUri, required token, required hostHeader}) =>
+          DshClient.connect(baseUri: baseUri, token: token, hostHeader: hostHeader, startMux: false),
+    );
+    addTearDown(link.close);
+    await link.open();
+    expect(link.dshStartSkipped, isTrue);
+    expect((await link.agents!.dshOnComputer()).running, isFalse);
+    await Future.wait([link.useDsh(), link.useDsh()]);
+    expect(link.hasDsh, isTrue);
+    expect((await link.agents!.dshOnComputer()).usable, isTrue);
+  }, skip: skip);
 
   test('a computer without DSH says so, and one with it can start it', () async {
     final bin = Directory('${home.path}/bin');

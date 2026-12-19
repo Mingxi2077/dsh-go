@@ -95,25 +95,20 @@ class SystemAccountBrowser implements AccountBrowser {
 
 final accountBrowserProvider = Provider<AccountBrowser>((ref) => const SystemAccountBrowser());
 
+ComputerLink _desktopLink(Ref ref) {
+  final link = ref.read(hostLinkProvider(HostRef.thisComputer));
+  if (link is! ComputerLink) throw const DshTransportException('the computer is not connected');
+  return link;
+}
+
 /// Starts the local engine when it is installed but stopped (onboarding can
 /// reach the sign-in step on a relaunch before anything started it).
 final accountEngineStarterProvider = Provider<Future<void> Function()>((ref) {
   if (ref.watch(defaultHostProvider).isThisComputer) {
     return () async {
-      final link = ref.read(hostLinkProvider(HostRef.thisComputer));
-      if (link is ComputerLink && link.status.isConnected && !link.hasDsh) {
-        await link.useDsh();
-        return;
-      }
-      final conn = ref.read(remoteConnectionProvider(HostRef.thisComputer));
-      if (conn.hasError || link?.status.phase == HostLinkPhase.failed) {
-        ref.read(remoteConnectionProvider(HostRef.thisComputer).notifier).retry();
-        return;
-      }
-      final presence = ref.read(dshPresenceProvider).value;
-      if (presence != null && presence.installed && !presence.running) {
-        await ref.read(dshPresenceProvider.notifier).start();
-      }
+      final link = _desktopLink(ref);
+      await link.useDsh();
+      if (!link.hasDsh) throw const SignInFailure(SignInFailureKind.noRuntime);
     };
   }
   return () async {
@@ -179,9 +174,10 @@ enum SignInFailureKind {
 }
 
 class SignInFailure {
-  const SignInFailure(this.kind);
+  const SignInFailure(this.kind, {this.startupError});
 
   final SignInFailureKind kind;
+  final String? startupError;
 
   String get title => switch (kind) {
     SignInFailureKind.offline => appL10n.stateAccountUnreachable,
@@ -201,7 +197,7 @@ class SignInFailure {
     SignInFailureKind.rejected => appL10n.stateAuthorizationFailed,
     SignInFailureKind.timeout => appL10n.stateAuthorizationExpired,
     SignInFailureKind.storage => appL10n.stateRestartEngineRetry,
-    SignInFailureKind.engine => appL10n.stateEngineStartingRetry,
+    SignInFailureKind.engine => startupError ?? appL10n.stateEngineStartingRetry,
     SignInFailureKind.interrupted => appL10n.stateEngineDisconnectedSignIn,
     SignInFailureKind.unsupported => appL10n.stateUpdateRuntimeOrKey,
     SignInFailureKind.noRuntime => appL10n.localEnvSignInInstallFirst,
@@ -378,6 +374,8 @@ class AccountController extends Notifier<AccountState> {
 
   // ── Public API ──
 
+  Future<void> clearDesktopApiKey() => ref.read(desktopKeySyncProvider).clear(_desktopLink(ref));
+
   /// Starts (or rejoins) a browser sign-in and resolves when it ends. The
   /// authorization page opens with Platform's `theme` matching [brightness].
   Future<SignInResult> signIn({Brightness? brightness}) {
@@ -524,14 +522,12 @@ class AccountController extends Notifier<AccountState> {
     _api = api;
     _apiGeneration++;
     _profileGeneration++;
+    final run = _run;
+    if (previous != null && run != null) {
+      _fail(run, const SignInFailure(SignInFailureKind.interrupted));
+    }
     if (api == null) {
       if (!_built) return;
-      final run = _run;
-      if (run != null && !run.preparing) {
-        // The attempt lived in the engine that just went away.
-        _fail(run, const SignInFailure(SignInFailureKind.interrupted));
-        return;
-      }
       // Keep the last known login (the grant outlives the process); an attempt
       // someone else was running died with the engine.
       _set(state.copyWith(connected: false, phase: state.signingIn ? AccountPhase.unknown : null));
@@ -580,6 +576,10 @@ class AccountController extends Notifier<AccountState> {
     _sub?.cancel();
     _sub = null;
     _retry?.cancel();
+    final run = _run;
+    if (_muxGeneration != null && run != null && run.preparing) {
+      _fail(run, const SignInFailure(SignInFailureKind.interrupted));
+    }
     _muxGeneration = current;
     _apiGeneration++;
     _profileGeneration++;
@@ -655,7 +655,8 @@ class AccountController extends Notifier<AccountState> {
     // Nothing to wait 90 s for: say so at once. (The runtime's state lives
     // as long as the app; without it there is no report to go by.)
     if (ref.read(defaultHostProvider).isThisComputer) {
-      if (ref.exists(dshPresenceProvider) && ref.read(dshPresenceProvider).value?.installed == false) {
+      final presence = ref.exists(dshPresenceProvider) ? ref.read(dshPresenceProvider).value : null;
+      if (_api == null && presence != null && !presence.installed && !presence.running) {
         _fail(run, const SignInFailure(SignInFailureKind.noRuntime));
         return;
       }
@@ -665,9 +666,20 @@ class AccountController extends Notifier<AccountState> {
     }
     try {
       await ref.read(accountEngineStarterProvider)();
-    } catch (_) {
-      // The wait below reports an engine that never comes up.
+    } catch (error) {
+      if (!ref.mounted) return;
+      if (ref.read(defaultHostProvider).isThisComputer) {
+        _fail(
+          run,
+          error is SignInFailure
+              ? error
+              : SignInFailure(SignInFailureKind.engine, startupError: appL10n.computerDshFailed('$error')),
+        );
+        return;
+      }
+      // The mobile runtime reports startup asynchronously below.
     }
+    if (!ref.mounted || !identical(_run, run)) return;
     final AccountApi api;
     try {
       api = await _waitForApi();

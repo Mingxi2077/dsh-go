@@ -40,6 +40,7 @@ import '../../state/compose_inbox.dart';
 import '../../state/composer_insert.dart';
 import '../../state/phone_skill_use.dart';
 import '../../state/composer_quote.dart';
+import '../../state/agent_backend_state.dart' show agentBackendChoiceProvider;
 import '../../state/connection_state.dart';
 import '../../state/draft_store.dart';
 import '../../state/drawer_view_state.dart';
@@ -347,6 +348,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// Only this wait may resume a send or clear the composer's busy state.
   Object? _syncWait;
+  bool _wakingForSend = false;
 
   /// How the last turn ended, for the header's live region.
   String? _spoken;
@@ -800,7 +802,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     if (_mentions.pickHighlighted()) return;
     final typed = _input.text.trim();
     final drafts = _drafts;
-    if ((typed.isEmpty && drafts.isEmpty) || _creating != null || _syncWait != null) return;
+    if ((typed.isEmpty && drafts.isEmpty) || _creating != null || _syncWait != null || _wakingForSend) return;
+    final host = ref.read(activeHostProvider);
+    if (host.kind == HostKind.computer && ref.read(activeConnectionProvider).value?.hasDsh != true) {
+      final link = ref.read(hostLinkProvider(host));
+      if (link is! ComputerLink) return;
+      final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
+      setState(() => _wakingForSend = true);
+      try {
+        await link.useDsh();
+      } catch (error) {
+        if (mounted && ref.read(activeHostProvider) == host) _toast(appL10n.computerDshFailed('$error'));
+        return;
+      } finally {
+        if (mounted) setState(() => _wakingForSend = false);
+      }
+      // Promotion replaces the agent-only client (and draft scope), not the user's draft.
+      if (!mounted ||
+          ref.read(activeHostProvider) != host ||
+          ref.read(currentSessionProvider.notifier).selectionRevision != selection ||
+          ref.read(agentBackendChoiceProvider) != null ||
+          _input.text.trim() != typed ||
+          !identical(drafts, _drafts) ||
+          ref.read(activeConnectionProvider).value?.hasDsh != true ||
+          !identical(ref.read(activeConnectionProvider).value?.client, link.currentClient)) {
+        return;
+      }
+    }
     // Generation mode: an ordinary message whose first line is the
     // parameter header (media-generation §8, revision of 2026-10-28).
     final generate = ref.read(generateModeProvider).byKey[_draftKey];
@@ -1878,10 +1906,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       _ => null,
     };
     if (computerLink != null) {
-      final install = !computerLink.dshInstalled;
+      final install = !computerLink.dshInstalled && !computerLink.dshRunning;
       return ChatIdleAction(
-        message: install ? l10n.computerNoDshTitle : l10n.computerDshIdleTitle,
-        label: install ? l10n.computerInstallDsh : l10n.computerStartDsh,
+        message: computerLink.dshRunning
+            ? l10n.commonEngineUnreachable
+            : install
+            ? l10n.computerNoDshTitle
+            : l10n.computerDshIdleTitle,
+        label: computerLink.dshRunning
+            ? l10n.commonRetry
+            : install
+            ? l10n.computerInstallDsh
+            : l10n.computerStartDsh,
         onTap: () async {
           final messenger = ScaffoldMessenger.maybeOf(context);
           try {
@@ -1911,6 +1947,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final host = ref.watch(activeHostProvider);
     // A computer without DSH is connected for its agents, not for conversations.
     final connected = conn != null && conn.hasDsh;
+    final lazy =
+        host.kind == HostKind.computer &&
+        conn != null &&
+        !connected &&
+        switch (ref.watch(hostLinkProvider(host))) {
+          ComputerLink link => link.dshInstalled && !link.dshRunning,
+          _ => false,
+        };
     final local = host.isLocal;
     final starting = local && ref.watch(localRuntimeProvider.select((s) => s.status.phase == RuntimePhase.starting));
     final tidying = starting && ref.watch(localRuntimeProvider.select((s) => s.status.tidyingFiles));
@@ -1959,7 +2003,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     // start back into the last one, auto start off): the empty page with its
     // one fix rather than a blank list.
     final idleBlank =
-        idle != null && sessionId != null && ref.watch(chatProvider(sessionId).select((s) => s.items.isEmpty));
+        (idle != null || conn?.hasDsh == false) &&
+        sessionId != null &&
+        ref.watch(chatProvider(sessionId).select((s) => s.items.isEmpty));
 
     // 只盯顶栏 / 输入条需要的几个字段:流式增量不重建整页。
     final chat = sessionId == null
@@ -2623,11 +2669,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                           // The page's context: Scaffold drops the keyboard inset below.
                           maxLines: Composer.linesFor(context),
                           focusNode: _focus,
-                          connected: connected,
+                          connected: connected || lazy,
                           running: chat?.running ?? false,
                           stopping: chat?.stopping ?? false,
-                          sessionReady: chat?.controlReady ?? true,
-                          busy: _creating != null || _syncWait != null,
+                          sessionReady: lazy || (chat?.controlReady ?? true),
+                          busy: _wakingForSend || _creating != null || _syncWait != null,
                           // The header, the tool row and the strip
                           // already say an approval waits: the hint
                           // stays the plain one.

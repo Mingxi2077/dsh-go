@@ -2,8 +2,16 @@
 //
 //   flutter test test/search
 
+import 'dart:async';
+
+import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/remote/computer/computer_link.dart';
+import 'package:dsh_app/remote/computer/computer_road.dart';
+import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/session_search.dart';
 import 'package:dsh_app/state/sessions_state.dart';
+import 'package:dsh_app/ui/shell/drawer/drawer_actions.dart';
 import 'package:dsh_app/ui/shell/session_search_page.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +20,7 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../chat/support/harness.dart' show fakeConnection;
 import '../shell/golden_harness.dart';
 import 'support.dart';
 
@@ -47,8 +56,124 @@ Future<void> settleSearch(WidgetTester tester) async {
 
 Finder tileOf(String title) => find.ancestor(of: find.text(title), matching: find.byType(SearchResultTile));
 
+const _paired = HostRef.computer('desk');
+
+class _PairedHost extends ActiveHostController {
+  @override
+  HostRef build() => _paired;
+}
+
+class _SleepingLink extends ComputerLink {
+  _SleepingLink() : super(road: LoopbackRoad(() => throw StateError('unused')));
+
+  final ready = Completer<void>();
+  final _clients = StreamController<DshClient>.broadcast(sync: true);
+
+  @override
+  Future<DshClient> open() async => fakeConnection.client;
+
+  @override
+  Stream<DshClient> get clients => _clients.stream;
+
+  @override
+  Future<void> close() async {
+    await _clients.close();
+    await super.close();
+  }
+
+  int wakes = 0;
+
+  @override
+  bool hasDsh = false;
+
+  @override
+  Future<void> useDsh({bool install = false}) async {
+    wakes++;
+    await ready.future;
+    hasDsh = true;
+    _clients.add(fakeConnection.client);
+  }
+}
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  Future<(_SleepingLink, ProviderContainer)> pumpSleepingHost(WidgetTester tester, {bool archived = false}) async {
+    usePhoneSurface(tester);
+    final link = _SleepingLink();
+    addTearDown(link.close);
+    await tester.pumpWidget(
+      goldenApp(
+        home: Scaffold(
+          body: SafeArea(
+            child: Consumer(
+              builder: (context, ref, _) {
+                ref.watch(activeConnectionProvider);
+                return archived
+                    ? TextButton(onPressed: () => openDrawerViewOptions(context, ref), child: const Text('options'))
+                    : SessionSearchBar(onClose: () {});
+              },
+            ),
+          ),
+        ),
+        brightness: Brightness.light,
+        overrides: [
+          ...searchOverrides(FakeContentSearch()),
+          activeHostProvider.overrideWith(_PairedHost.new),
+          hostNameProvider(_paired).overrideWithValue('Desk'),
+          hostLinkProvider(_paired).overrideWithValue(link),
+          activeConnectionProvider.overrideWith((ref) => ref.watch(remoteConnectionProvider(_paired))),
+        ],
+      ),
+    );
+    await tester.pump();
+    final container = ProviderScope.containerOf(tester.element(find.byType(Scaffold)));
+    expect(container.read(activeConnectionProvider).requireValue!.hasDsh, isFalse);
+    return (link, container);
+  }
+
+  testWidgets('double search during Web startup pushes just one search page', (tester) async {
+    final (link, _) = await pumpSleepingHost(tester);
+    final context = tester.element(find.byType(SessionSearchBar));
+    final first = showSessionSearch(context);
+    final second = showSessionSearch(context);
+    link.ready.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(SessionSearchPage, skipOffstage: false), findsOneWidget);
+    expect(link.wakes, 1);
+    tester.state<NavigatorState>(find.byType(Navigator)).pop('s6');
+    await tester.pumpAndSettle();
+    expect(await first, 's6');
+    expect(await second, isNull);
+  });
+
+  for (final (archived, switchHost) in [(false, false), (true, false), (true, true)]) {
+    testWidgets('phone search waits for paired Web (archive: $archived, switch: $switchHost)', (tester) async {
+      final (link, container) = await pumpSleepingHost(tester, archived: archived);
+      if (archived) {
+        await tester.tap(find.text('options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(appL10n.shellArchived));
+      } else {
+        await tester.tap(find.bySemanticsLabel('搜索对话'));
+      }
+      await tester.pumpAndSettle();
+      expect(link.wakes, 1);
+      expect(find.byType(SessionSearchPage), findsNothing);
+      if (switchHost) {
+        container.read(activeHostProvider.notifier).select(HostRef.local);
+      }
+      link.ready.complete();
+      await tester.pumpAndSettle();
+      if (switchHost) {
+        expect(find.byType(SessionSearchPage), findsNothing);
+      } else {
+        expect(container.read(activeConnectionProvider).requireValue!.hasDsh, isTrue);
+        expect(tester.widget<SessionSearchPage>(find.byType(SessionSearchPage)).archivedOnly, archived);
+        expect(find.byType(TextField), findsOneWidget);
+      }
+    });
+  }
 
   testWidgets('archive browser lists archived chats before searching and never mixes active hits', (tester) async {
     final backend = FakeContentSearch(results: {'登录': (items: loginHits, hasMore: false)});

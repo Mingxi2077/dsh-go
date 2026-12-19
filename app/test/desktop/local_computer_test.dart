@@ -9,12 +9,16 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dsh_app/desktop/dsh_presence.dart';
 import 'package:dsh_app/desktop/local_computer.dart';
 import 'package:dsh_app/desktop/this_computer.dart';
 import 'package:dsh_app/desktop/windows_firewall.dart';
+import 'package:dsh_app/remote/computer/computer_link.dart';
+import 'package:dsh_app/remote/link_status.dart';
 import 'package:dsh_app/remote/ssh/agent_host_package.dart';
 import 'package:dsh_app/state/agent_host_state.dart';
-import 'package:dsh_app/state/connection_state.dart' show thisHostPlaceProvider;
+import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/state/hosts_state.dart' show HostRef, activeHostProvider;
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -100,6 +104,129 @@ void main() {
       }
     }
   }
+
+  test('terminal host failure releases place waiters, retry waits for the new run', () async {
+    addTearDown(() => home.deleteSync());
+    final host = _RestartingHost(home, AgentHostPlace(port: 1, token: 'test'))..attempts = 1;
+    final container = ProviderContainer(overrides: [localHostProvider.overrideWithValue(host)]);
+    addTearDown(container.dispose);
+    final controller = container.read(localComputerProvider.notifier);
+    final first = controller.place();
+    const error = SocketException('cold failure');
+    host.failed.completeError(error);
+    await expectLater(first.timeout(const Duration(seconds: 1)), throwsA(same(error)));
+    await expectLater(controller.place(), throwsA(same(error)));
+    expect(container.read(localComputerProvider).phase, ThisComputerPhase.failed);
+    final retry = controller.retry();
+    final second = controller.place();
+    expect(second, isNot(same(first)));
+    const refusal = SocketException('retry failure');
+    host.resumed.completeError(refusal);
+    await expectLater(second, throwsA(same(refusal)));
+    await retry;
+  });
+
+  final local = remoteConnectionProvider(HostRef.thisComputer);
+  final localLink = hostLinkProvider(HostRef.thisComputer);
+
+  Future<(ProviderContainer, _RestartingHost, List<String>)> openLocal({required bool failFirst}) async {
+    addTearDown(() => home.deleteSync());
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final host = _RestartingHost(home, AgentHostPlace(port: server.port, token: 'test'))
+      ..attempts = failFirst ? 1 : 0;
+    final actions = <String>[];
+    server.listen((request) async {
+      final response = request.response;
+      if (request.uri.path == '/dsh-go/v1/gateway') {
+        response.bufferOutput = false;
+        response.write('data: {"id":"a","name":"desk"}\n\n');
+        await response.flush();
+        return;
+      }
+      if (request.method == 'POST') {
+        final body = jsonDecode(await utf8.decoder.bind(request).join());
+        actions.add(body['action'] as String);
+      }
+      response.headers.contentType = ContentType.json;
+      response.write(jsonEncode({'v': 1, 'version': '2.1.0', 'installed': failFirst || actions.contains('install')}));
+      await response.close();
+    });
+    final container = ProviderContainer(
+      retry: (_, _) => null,
+      overrides: [
+        ...thisComputerOverrides(),
+        localHostProvider.overrideWithValue(host),
+        settingsProvider.overrideWithBuild((_, _) => const AppSettings(loaded: true)),
+        networkKicksProvider.overrideWithValue(const Stream.empty()),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(local, (_, _) {});
+    return (container, host, actions);
+  }
+
+  test('manual Host retry restores failed local link without starting Web or replacing a healthy client', () async {
+    final (container, host, actions) = await openLocal(failFirst: true);
+    final link = container.read(localLink) as ComputerLink;
+    host.failed.completeError(const SocketException('cold failure'));
+    await expectLater(container.read(local.future), throwsA(isA<HostLinkError>()));
+    expect(link.status.phase, HostLinkPhase.failed);
+    final controller = container.read(thisComputerProvider.notifier);
+    unawaited(controller.retry());
+    host.resumed.complete(host.up);
+    await _until(() => container.read(thisComputerProvider).phase == ThisComputerPhase.ready);
+    final connection = await container.read(local.future);
+    expect(connection!.hasDsh, isFalse);
+    expect(link.status.phase, HostLinkPhase.connected);
+    expect(link.dshInstalled, isTrue);
+    unawaited(controller.retry());
+    await _until(() => container.read(thisComputerProvider).hostEpoch == 2);
+    expect(container.read(local).requireValue, same(connection));
+    expect(actions, isEmpty);
+  });
+
+  test('manual Host retry restores a failed reconnect despite stale AsyncData', () async {
+    final (container, host, actions) = await openLocal(failFirst: false);
+    final connection = await container.read(local.future);
+    final link = container.read(localLink) as ComputerLink;
+    final controller = container.read(thisComputerProvider.notifier);
+    await _until(() => container.read(thisComputerProvider).phase == ThisComputerPhase.ready);
+    final failedRun = controller.retry();
+    host.failed.completeError(const SocketException('host stopped'));
+    await failedRun;
+    link.agents!.close();
+    final failed = link.statuses.firstWhere((s) => s.phase == HostLinkPhase.failed);
+    link.kick();
+    await failed;
+    expect(container.read(local).requireValue, same(connection));
+
+    unawaited(controller.retry());
+    host.resumed.complete(host.up);
+    await _until(() => container.read(thisComputerProvider).phase == ThisComputerPhase.ready);
+    final restored = await container.read(local.future);
+    expect(link.status.phase, HostLinkPhase.connected);
+    expect(restored!.client, same(connection!.client));
+    expect(restored.hasDsh, isFalse);
+    expect(actions, isEmpty);
+  });
+
+  test('first-run install updates the existing local link without starting Web', () async {
+    final (container, _, actions) = await openLocal(failFirst: false);
+    final connection = await container.read(local.future);
+    final link = container.read(localLink) as ComputerLink;
+    expect(link.dshInstalled, isFalse);
+    await _until(() => container.read(thisComputerProvider).phase == ThisComputerPhase.ready);
+    container.listen(dshPresenceProvider, (_, _) {});
+    await container.read(dshPresenceProvider.future);
+    await container.read(dshPresenceProvider.notifier).install();
+    expect(container.read(dshPresenceProvider).requireValue!.installed, isTrue);
+    expect(link.dshInstalled, isTrue);
+    expect(link.dshRunning, isFalse);
+    expect(link.dshStartSkipped, isTrue);
+    expect(container.read(local).requireValue!.client, same(connection!.client));
+    expect(actions, ['install']);
+  });
 
   test('all place waiters survive a failed attempt after the gateway watch ends', () async {
     addTearDown(() => home.deleteSync());

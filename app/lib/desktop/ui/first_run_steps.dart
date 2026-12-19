@@ -765,11 +765,11 @@ class DesktopSetupReadyStep extends ConsumerWidget {
     final l10n = context.l10n;
     final theme = Theme.of(context);
     final colors = DshColors.of(context);
-    final dsh = ref.watch(dshPresenceProvider).value;
-    final hideAcpDsh = dsh != null && dsh.installed;
+    final dsh = ref.watch(dshReadinessProvider);
+    final hideAcpDsh = dsh != null && (dsh.installed || dsh.usable);
     final backends = ref.watch(agentBackendsProvider).value?.backends ?? const <AgentBackendInfo>[];
     final readyCount =
-        (dsh != null && dsh.installed ? 1 : 0) +
+        (dsh?.ready == true ? 1 : 0) +
         backends
             .where((b) => (!hideAcpDsh || b.id != acpDshBackendId) && agentBackendStatus(l10n, b).$1 == StatusTone.ok)
             .length;

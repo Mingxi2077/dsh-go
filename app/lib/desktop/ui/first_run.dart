@@ -372,10 +372,10 @@ class _ScanState extends ConsumerState<_Scan> {
     final scanState = ref.watch(agentBackendsScanProvider);
     final activeConnection = ref.watch(activeConnectionProvider);
     final backendsConnection = ref.watch(agentBackendsConnectionProvider);
-    final dsh = ref.watch(dshPresenceProvider).value;
+    final dsh = ref.watch(dshReadinessProvider);
     final computerPhase = ref.watch(thisComputerProvider.select((c) => c.phase));
     final starting = computerPhase == ThisComputerPhase.starting;
-    final hideAcpDsh = dsh != null && dsh.installed;
+    final hideAcpDsh = dsh != null && (dsh.installed || dsh.usable);
     final backends = [
       for (final backend in snapshot.value?.backends ?? const <AgentBackendInfo>[])
         if ((!hideAcpDsh || backend.id != acpDshBackendId) &&
@@ -418,11 +418,11 @@ class _ScanState extends ConsumerState<_Scan> {
     final colors = DshColors.of(context);
     final scheme = theme.colorScheme;
     final readyCount =
-        (dsh != null && dsh.installed ? 1 : 0) +
+        (dsh?.ready == true ? 1 : 0) +
         backends.where((b) => !b.isChecking && agentBackendStatus(l10n, b).$1 == StatusTone.ok).length;
     final signInCount = backends.where((b) => !b.isChecking && b.installed && b.signInMissing).length;
     final installableCount =
-        (dsh != null && !dsh.installed ? 1 : 0) +
+        (dsh != null && !dsh.installed && !dsh.running ? 1 : 0) +
         backends
             .where((b) => !b.installed && !b.isChecking && !(b.isBroken && !b.stale) && !b.stale && b.installVersion != null)
             .length;
@@ -756,14 +756,18 @@ class _DshRow extends ConsumerWidget {
       label: l10n.agentBackendDsh,
       about: [
         ?dsh.version,
-        dsh.running
+        dsh.probeFailed
+            ? l10n.commonEngineUnreachable
+            : dsh.usable
             ? l10n.desktopDshRunning
             : dsh.installed
             ? l10n.desktopDshFound
             : l10n.desktopCanInstall,
       ].join(' · '),
       // Found is enough: the host starts it when a conversation needs it.
-      trailing: dsh.installed
+      trailing: dsh.probeFailed
+          ? Icon(AppIcons.error, size: 16, color: theme.colorScheme.error)
+          : dsh.ready
           ? DrawnCheck(size: 16, color: colors.success)
           : OutlinedButton(
               style: _AgentRow._small(theme),

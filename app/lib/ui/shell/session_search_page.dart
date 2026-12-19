@@ -16,6 +16,7 @@ import '../../state/session_list_refresh.dart';
 import '../../state/session_search.dart';
 import '../../state/sessions_state.dart';
 import '../common/app_sheet.dart';
+import '../common/computer_dsh.dart';
 import '../common/empty_view.dart';
 import '../common/fade_in.dart';
 import '../common/pressable.dart';
@@ -101,9 +102,24 @@ class SessionSearchBar extends ConsumerWidget {
   }
 }
 
+final _openingSearch = <(NavigatorState, HostRef)>{};
+
 /// Opens the search page; resolves to the picked session id, or null.
-Future<String?> showSessionSearch(BuildContext context, {bool archivedOnly = false}) {
-  return Navigator.of(context).push<String>(
+Future<String?> showSessionSearch(BuildContext context, {bool archivedOnly = false}) async {
+  final container = ProviderScope.containerOf(context, listen: false);
+  final host = container.read(activeHostProvider);
+  final navigator = Navigator.of(context);
+  if (host.kind == HostKind.computer && container.read(activeConnectionProvider).value?.hasDsh != true) {
+    final entry = (navigator, host);
+    if (!_openingSearch.add(entry)) return null;
+    try {
+      final ready = await requireComputerDsh(context);
+      if (!ready || !context.mounted || container.read(activeHostProvider) != host) return null;
+    } finally {
+      _openingSearch.remove(entry);
+    }
+  }
+  return navigator.push<String>(
     PageRouteBuilder<String>(
       transitionDuration: AppMotion.of(context, AppMotion.standard),
       reverseTransitionDuration: AppMotion.of(context, AppMotion.quick),

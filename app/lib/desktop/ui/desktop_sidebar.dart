@@ -61,6 +61,7 @@ class DesktopSidebar extends ConsumerWidget {
     required this.onFeatures,
     required this.onSettings,
     required this.onManageWorkspaces,
+    this.onArchived,
     this.onAgentSignIn,
     this.onUpdate,
   });
@@ -82,6 +83,7 @@ class DesktopSidebar extends ConsumerWidget {
   final VoidCallback onFeatures;
   final VoidCallback onSettings;
   final VoidCallback onManageWorkspaces;
+  final VoidCallback? onArchived;
 
   /// Opens sign-in beside the sidebar when an agent needs an account before use.
   final ValueChanged<String>? onAgentSignIn;
@@ -111,6 +113,7 @@ class DesktopSidebar extends ConsumerWidget {
             onNewChat: onNewChat,
             onChatShown: onChatShown,
             onManageWorkspaces: onManageWorkspaces,
+            onArchived: onArchived,
             onAgentSignIn: onAgentSignIn,
           ),
         ),
@@ -342,12 +345,14 @@ class _Chats extends ConsumerWidget {
     required this.onNewChat,
     required this.onChatShown,
     required this.onManageWorkspaces,
+    this.onArchived,
     this.onAgentSignIn,
   });
 
   final VoidCallback onNewChat;
   final VoidCallback onChatShown;
   final VoidCallback onManageWorkspaces;
+  final VoidCallback? onArchived;
   final ValueChanged<String>? onAgentSignIn;
 
   @override
@@ -355,7 +360,9 @@ class _Chats extends ConsumerWidget {
     final l10n = context.l10n, theme = Theme.of(context), colors = DshColors.of(context);
     final external = ref.watch(activeAgentBackendProvider) != null;
     final switcher =
-        ref.watch(workspacesProvider.select((s) => s.ready)) || ref.watch(drawerScopeProvider)?.readOnly == true;
+        ref.watch(workspacesProvider.select((s) => s.ready)) ||
+        ref.watch(canAddLocalWorkspaceProvider) ||
+        ref.watch(drawerScopeProvider)?.readOnly == true;
     return Material(
       type: MaterialType.transparency,
       child: Column(
@@ -383,7 +390,7 @@ class _Chats extends ConsumerWidget {
                   DesktopKey(
                     icon: AppIcons.more,
                     tooltip: l10n.shellChatList,
-                    onPressed: () => openDrawerViewOptions(context, ref),
+                    onPressed: () => openDrawerViewOptions(context, ref, onArchived: onArchived),
                   ),
                   const SizedBox(width: 2),
                 ],

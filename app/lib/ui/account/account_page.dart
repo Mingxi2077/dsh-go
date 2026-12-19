@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/account_state.dart';
+import '../../state/hosts_state.dart';
 import '../../state/settings_state.dart';
 import '../chat/balance_widgets.dart' show BalanceSettingsLine;
 import '../common/app_dialog.dart';
@@ -514,8 +515,16 @@ Future<void> manageApiKey(BuildContext context, WidgetRef ref) async {
           ],
         ),
       );
-      if (ok != true) return;
+      if (ok != true || !context.mounted) return;
       Feel.thud();
+      if (ref.read(defaultHostProvider).isThisComputer) {
+        try {
+          await ref.read(accountProvider.notifier).clearDesktopApiKey();
+        } catch (error) {
+          if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$error')));
+        }
+        return;
+      }
       try {
         await ref.read(settingsProvider.notifier).setApiKey('');
       } catch (e) {

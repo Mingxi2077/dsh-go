@@ -13,11 +13,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 
 import '../l10n/l10n.dart' show appL10n;
+import '../remote/computer/computer_link.dart';
+import '../remote/link_status.dart' show HostLinkPhase;
 import '../remote/ssh/agent_host_package.dart';
 import '../state/agent_host_state.dart' show agentHostPackageProvider;
 import '../state/app_info.dart';
 import '../state/connection_state.dart'
-    show HostConnection, thisHostAgentsConnectionProvider, thisHostPlaceProvider;
+    show
+        HostConnection,
+        hostLinkProvider,
+        remoteConnectionProvider,
+        thisHostAgentsConnectionProvider,
+        thisHostPlaceProvider;
 import '../state/hosts_state.dart' show HostKind, HostRef, defaultHostProvider;
 import 'dsh_presence.dart';
 import 'this_computer.dart';
@@ -431,6 +438,7 @@ class LocalComputerController extends ThisComputerController {
     _cancelWatch?.call();
     _cancelWatch = null;
     _stopRemoteWatch(clearAccount: true);
+    if (_placed.isCompleted) _placed = Completer<AgentHostPlace>();
     state = const ThisComputer();
     return _run(++_round);
   }
@@ -514,13 +522,23 @@ class LocalComputerController extends ThisComputerController {
           connection,
           (next) {
             if (!_current(round)) return;
-            announced = true;
             state = ThisComputer(
               phase: ThisComputerPhase.ready,
               gateway: next,
               remoteAccount: _remoteAccount,
               hostEpoch: epoch,
             );
+            if (!announced) {
+              announced = true;
+              // A failed reconnect can leave the last successful connection in AsyncData.
+              final local = remoteConnectionProvider(HostRef.thisComputer);
+              if (ref.exists(local)) {
+                final link = ref.read(hostLinkProvider(HostRef.thisComputer));
+                if (ref.read(local).hasError || link?.status.phase == HostLinkPhase.failed) {
+                  ref.read(local.notifier).retry();
+                }
+              }
+            }
           },
           onCancel: (cancel) {
             if (_current(round)) {
@@ -531,10 +549,15 @@ class LocalComputerController extends ThisComputerController {
           },
         );
         if (!announced) throw const HttpException('watch closed before initial state');
-      } on Object catch (error) {
+      } on Object catch (error, stack) {
         if (!_current(round)) return;
         // Before the first answer the person is told; after it the host may only be restarting.
         if (!announced) {
+          _place = null;
+          if (_placed.isCompleted) _placed = Completer<AgentHostPlace>();
+          // The host can fail before the first link asks for its address.
+          _placed.future.ignore();
+          _placed.completeError(error, stack);
           state = ThisComputer(phase: ThisComputerPhase.failed, error: error);
           return;
         }
@@ -751,7 +774,15 @@ class LocalDshPresence extends DshPresenceController {
   Future<void> start() => _do((connection) => connection.startDshOnComputer());
 
   @override
-  Future<void> install() => _do((connection) => connection.installDshOnComputer());
+  Future<void> install() => _do((connection) async {
+    final found = await connection.installDshOnComputer();
+    final local = hostLinkProvider(HostRef.thisComputer);
+    if (ref.mounted && identical(connection, _computer.connection) && ref.exists(local)) {
+      final link = ref.read(local);
+      if (link is ComputerLink) link.syncDshPresence(found);
+    }
+    return found;
+  });
 
   /// A refusal or a failure is kept as the error of the state, beside what was known before.
   Future<void> _do(Future<DshOnComputer> Function(DshConnection connection) action) async {

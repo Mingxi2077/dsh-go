@@ -452,6 +452,7 @@ List<HiveSource> _hiveSources(Ref ref, {required bool across}) {
     direct.add(candidate);
   }
 
+  // The shared link checks the active host at probe time; observing a peer is not Web demand.
   for (final host in otherComputers) {
     addDirect(host, ref.watch(remoteConnectionProvider(host)).value, requireConnected: false);
   }

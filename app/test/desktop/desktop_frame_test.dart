@@ -2,22 +2,35 @@
 // sidebar folding and resizing, a right click standing in for a long press, and a phone
 // taking the pairing code.
 
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dsh_app/desktop/dsh_presence.dart';
 import 'package:dsh_app/desktop/this_computer.dart';
 import 'package:dsh_app/desktop/ui/desktop_layout_state.dart';
 import 'package:dsh_app/desktop/ui/desktop_sidebar.dart';
 import 'package:dsh_app/desktop/ui/first_run.dart';
 import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/remote/computer/computer_link.dart';
+import 'package:dsh_app/remote/computer/computer_road.dart';
+import 'package:dsh_app/state/agent_backend_state.dart';
+import 'package:dsh_app/state/chat_state.dart';
+import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/phone_state.dart' show phoneChannelProvider;
 import 'package:dsh_app/state/sessions_state.dart';
+import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/ui/chat/chat_screen.dart';
 import 'package:dsh_app/ui/common/side_insets.dart';
 import 'package:dsh_app/ui/features/all_features_page.dart';
 import 'package:dsh_app/ui/hive/hive_page.dart';
 import 'package:dsh_app/ui/settings/settings_screen.dart';
 import 'package:dsh_app/ui/shell/home_shell.dart';
+import 'package:dsh_app/ui/shell/session_search_page.dart';
 import 'package:dsh_app/ui/shell/sessions_drawer.dart';
 import 'package:dsh_app/ui/shell/usage_upgrade_notice.dart';
 import 'package:dsh_app/ui/theme/theme.dart';
+import 'package:dsh_app/ui/workspace/directory_picker.dart';
 import 'package:dsh_app/usage/usage_net.dart';
 import 'package:dsh_app/usage/usage_stats.dart';
 import 'package:dsh_client/dsh_client.dart';
@@ -30,6 +43,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../chat/support/composer_fakes.dart' show FakeRpcCarrier;
 import '../chat/support/harness.dart';
 import '../shell/adaptive/support.dart';
 import '../usage/support.dart';
@@ -64,6 +78,88 @@ double _sidebarWidth(WidgetTester tester) => tester.getSize(find.byType(DesktopS
 
 bool _onScreen(WidgetTester tester, Finder finder) => finder.hitTestable().evaluate().isNotEmpty;
 
+class _Road extends LoopbackRoad {
+  _Road() : super(() => throw StateError('unused'));
+  final host = _Host();
+  @override
+  Future<AgentsAddress> connectAgents() async => host;
+}
+
+class _Host extends AgentsAddress {
+  _Host() : super(uri: Uri.parse('http://127.0.0.1:9'), token: 'test');
+  final gate = Completer<void>();
+  int wakes = 0;
+  bool broken = false;
+  @override
+  DshConnection connect() => _Connection(this);
+}
+
+class _Connection extends DshConnection {
+  _Connection(this.host) : super(host.uri);
+  final _Host host;
+
+  DshHttpResponse _reply(Map<String, Object?> data) =>
+      DshHttpResponse(200, 'application/json', utf8.encode(jsonEncode(data)));
+
+  @override
+  Future<DshHttpResponse> get(
+    String path, {
+    Map<String, String>? query,
+    Map<String, String>? headers,
+    Duration? timeout,
+    bool followRedirects = true,
+    int? maxResponseBytes,
+  }) async {
+    if (path == '/dsh-go/v1/agent-host') return _reply({'v': 1, 'version': 'test'});
+    return _reply({'v': 1, 'installed': true, 'running': host.broken});
+  }
+
+  @override
+  Future<DshHttpResponse> postJson(String path, Object? body, {Duration? timeout}) async {
+    expectSync(path, '/dsh-go/v1/dsh');
+    expectSync(body, {'action': 'start'});
+    host.wakes++;
+    await host.gate.future;
+    return _reply({'v': 1, 'installed': true, 'running': true, 'port': 4000, 'token': 'test'});
+  }
+}
+
+Future<(_Host, ProviderContainer)> _lazyFrame(WidgetTester tester, {bool broken = false}) async {
+  useDesktop(tester, const Size(1280, 800));
+  mockClipboard(tester);
+  final road = _Road()..host.broken = broken;
+  final link = ComputerLink(
+    road: road,
+    autoStartDsh: false,
+    connectClient: ({required baseUri, required token, required hostHeader}) async =>
+        DshClient.withCarrier(FakeRpcCarrier({})),
+  );
+  await tester.pumpWidget(
+    desktopApp(
+      overrides: [
+        for (final o in desktopOverrides(dsh: broken ? const DshPresence(installed: true, running: true) : sampleDsh))
+          if (o.origin != activeConnectionProvider &&
+              o.origin != sessionsProvider &&
+              o.origin != settingsProvider &&
+              o.origin != currentSessionProvider)
+            o,
+        sessionsProvider.overrideWith(FakeSessions.new),
+        settingsProvider.overrideWith(() => TestSettings(const AppSettings(loaded: true, hardwareEnterSends: true))),
+        defaultHostProvider.overrideWithValue(HostRef.thisComputer),
+        localDrivesProvider.overrideWith((ref) async => [r'E:\']),
+        hostLinkProvider(HostRef.thisComputer).overrideWith((ref) {
+          ref.onDispose(link.close);
+          return link;
+        }),
+      ],
+    ),
+  );
+  await _settle(tester);
+  final container = ProviderScope.containerOf(tester.element(find.byType(Scaffold).first));
+  expect(container.read(activeConnectionProvider).value?.hasDsh, isFalse);
+  return (road.host, container);
+}
+
 void main() {
   setUpAll(loadDesktopFonts);
   setUp(() {
@@ -71,6 +167,121 @@ void main() {
     freezeClocks();
   });
   tearDown(thawClocks);
+
+  testWidgets('restored chat, settings, devices, agents and hide/resume are passive for 60s', (tester) async {
+    SharedPreferences.setMockInitialValues({'last_session_selection': '{"host":"computer:this","sessionId":"s1"}'});
+    final (host, container) = await _lazyFrame(tester);
+    expect(container.read(currentSessionProvider), 's1');
+    await tester.pump(const Duration(seconds: 60));
+    await _command(tester, LogicalKeyboardKey.digit3);
+    await _command(tester, LogicalKeyboardKey.comma);
+    await _command(tester, LogicalKeyboardKey.digit4);
+    await container.read(agentBackendChoiceProvider.notifier).select('acp:agy');
+    await _command(tester, LogicalKeyboardKey.digit1);
+    await container.read(agentBackendChoiceProvider.notifier).select(null);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _settle(tester);
+    expect(host.wakes, 0);
+  });
+
+  testWidgets('the agents-only sidebar opens the workspace picker without starting Web', (tester) async {
+    final (host, _) = await _lazyFrame(tester);
+    final switcher = find.descendant(
+      of: find.byType(DesktopSidebar),
+      matching: find.text(appL10n.remoteWorkspaceAllChats),
+    );
+    expect(switcher, findsOneWidget);
+    await tester.tap(switcher);
+    await _settle(tester);
+    await tester.tap(find.text(appL10n.remoteWorkspaceAdd));
+    await _settle(tester);
+    expect(find.text(r'E:\'), findsOneWidget);
+    expect(host.wakes, 0);
+  });
+
+  testWidgets('a running Web without an endpoint is not reported idle or ready', (tester) async {
+    final (host, container) = await _lazyFrame(tester, broken: true);
+    expect(container.read(dshReadinessProvider)?.ready, isFalse);
+    expect(find.text(appL10n.commonEngineUnreachable), findsOneWidget);
+    expect(find.text(appL10n.computerStartDsh), findsNothing);
+    expect(host.wakes, 0);
+  });
+
+  for (final action in ['new', 'existing', 'manual', 'title', 'shortcut', 'archive']) {
+    testWidgets('explicit $action waits for Web before continuing', (tester) async {
+      final (host, container) = await _lazyFrame(tester);
+      switch (action) {
+        case 'new':
+          await _command(tester, LogicalKeyboardKey.keyN);
+        case 'existing':
+          container.read(currentSessionProvider.notifier).select('s1');
+        case 'manual':
+          await tester.tap(find.text(appL10n.computerStartDsh));
+        case 'title':
+          await tester.tap(find.byKey(const ValueKey('desktop-title-search')));
+        case 'shortcut':
+          await _command(tester, LogicalKeyboardKey.keyK);
+        case 'archive':
+          await tester.tap(find.byTooltip(appL10n.shellChatList));
+          await _settle(tester);
+          await tester.tap(find.text(appL10n.shellArchived));
+      }
+      await _settle(tester);
+      expect(host.wakes, 1);
+      expect(find.byType(SessionSearchPage), findsNothing);
+      host.gate.complete();
+      await _settle(tester);
+      expect(container.read(activeConnectionProvider).value?.hasDsh, isTrue);
+      if (['title', 'shortcut', 'archive'].contains(action)) {
+        expect(tester.widget<SessionSearchPage>(find.byType(SessionSearchPage)).archivedOnly, action == 'archive');
+      }
+    });
+  }
+
+  testWidgets('a failed search never opens an empty page or drops the agent connection', (tester) async {
+    final (host, container) = await _lazyFrame(tester);
+    final agents = container.read(activeConnectionProvider).value!.client;
+    await _command(tester, LogicalKeyboardKey.keyK);
+    host.gate.completeError(StateError('start refused'));
+    await _settle(tester);
+    expect(find.textContaining('start refused'), findsOneWidget);
+    expect(find.byType(SessionSearchPage), findsNothing);
+    expect(container.read(activeConnectionProvider).value!.client, same(agents));
+  });
+
+  for (final outcome in ['send', 'failure', 'switch', 'edit']) {
+    testWidgets('first DSH submit keeps its draft during startup: $outcome', (tester) async {
+      final (host, container) = await _lazyFrame(tester);
+      final input = find.byType(TextField).last;
+      await tester.enterText(input, 'hello');
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(host.wakes, 1);
+      expect(tester.widget<TextField>(input).controller!.text, 'hello');
+      if (outcome == 'switch') container.read(activeHostProvider.notifier).select(const HostRef.computer('other'));
+      if (outcome == 'edit') await tester.enterText(input, 'edited');
+      if (outcome == 'failure') {
+        host.gate.completeError(StateError('start refused'));
+      } else {
+        host.gate.complete();
+      }
+      await _settle(tester);
+      final sessions = container.read(sessionsProvider.notifier) as FakeSessions;
+      expect(sessions.creates, outcome == 'send' ? 1 : 0);
+      if (outcome == 'send') {
+        final chat = container.read(chatProvider(sessions.created).notifier) as FakeChatController;
+        expect(chat.sent, ['hello']);
+      } else if (outcome != 'switch') {
+        expect(tester.widget<TextField>(input).controller!.text, outcome == 'edit' ? 'edited' : 'hello');
+        if (outcome == 'failure') expect(find.textContaining('start refused'), findsOneWidget);
+      }
+    });
+  }
 
   testWidgets('Ctrl+1…4 change the part in front and keep the one left', (tester) async {
     final container = await _pump(tester);

@@ -47,7 +47,7 @@ class UnifiedComputerLink implements HostLink, NetworkInspectableHostLink {
 
   final Backoff _backoff;
   final _statuses = StreamController<HostLinkStatus>.broadcast(sync: true);
-  final _clients = StreamController<DshClient>.broadcast();
+  final _clients = StreamController<DshClient>.broadcast(sync: true);
   final _delay = InterruptibleDelay();
 
   StreamSubscription<HostLinkStatus>? _primaryStatuses;
@@ -133,6 +133,10 @@ class UnifiedComputerLink implements HostLink, NetworkInspectableHostLink {
 
   void _onPrimaryClient(DshClient client) {
     if (_closed || _usingFallback) return;
+    if (identical(_client, client) && !primary.hasDsh) {
+      if (!_clients.isClosed) _clients.add(client);
+      return;
+    }
     _publishClient(client, fallback: false);
   }
 

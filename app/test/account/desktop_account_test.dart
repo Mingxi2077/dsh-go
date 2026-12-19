@@ -10,7 +10,8 @@
 import 'dart:async';
 
 import 'package:dsh_app/desktop/dsh_presence.dart';
-import 'package:dsh_app/remote/link_status.dart';
+import 'package:dsh_app/remote/computer/computer_link.dart';
+import 'package:dsh_app/remote/computer/computer_road.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/account_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
@@ -43,6 +44,7 @@ class _LoopbackDshCarrier extends DshHttpCarrier {
 
   final bool initialSignedIn;
   final rpcCalls = <(String, Map<String, Object?>)>[];
+  Completer<void>? setGate;
   _FakeDshMuxLink? link;
   Map<String, Object?> currentState = {
     'status': 'signed-out',
@@ -55,6 +57,7 @@ class _LoopbackDshCarrier extends DshHttpCarrier {
   @override
   Future<RpcResult> call(String endpoint, Map<String, Object?> args, {Duration? timeout}) async {
     rpcCalls.add((endpoint, Map<String, Object?>.from(args)));
+    if (endpoint == 'credentials/set') await setGate?.future;
     switch (endpoint) {
       case 'account/getState':
         return RpcOk(currentState);
@@ -166,22 +169,32 @@ class _StaticPresence extends DshPresenceController {
   Future<void> install() async {}
 }
 
-class _StubHostLink implements HostLink {
-  _StubHostLink(this.client);
+class _DelayedClear extends FakeSettings {
+  final deleting = Completer<void>();
+  final deleted = Completer<void>();
+
+  @override
+  Future<void> setApiKey(String key) async {
+    if (key.isEmpty) {
+      deleting.complete();
+      await deleted.future;
+    }
+    await super.setApiKey(key);
+  }
+}
+
+class _StubHostLink extends ComputerLink {
+  _StubHostLink(this.client, {this.hasDsh = true}) : super(road: LoopbackRoad(() => throw StateError('unused')));
 
   final DshClient client;
-  final _statuses = StreamController<HostLinkStatus>.broadcast(sync: true);
-  final _clients = StreamController<DshClient>.broadcast();
-  final HostLinkStatus _status = const HostLinkStatus(HostLinkPhase.connected);
+  final _clients = StreamController<DshClient>.broadcast(sync: true);
+  int wakes = 0;
 
   @override
-  HostLinkStatus get status => _status;
+  bool hasDsh;
 
   @override
-  DshClient? get currentClient => client;
-
-  @override
-  Stream<HostLinkStatus> get statuses => _statuses.stream;
+  DshClient get currentClient => client;
 
   @override
   Stream<DshClient> get clients => _clients.stream;
@@ -190,15 +203,16 @@ class _StubHostLink implements HostLink {
   Future<DshClient> open() async => client;
 
   @override
-  void kick() {}
-
-  @override
-  void retry() {}
+  Future<void> useDsh({bool install = false}) async {
+    wakes++;
+    hasDsh = true;
+    _clients.add(client);
+  }
 
   @override
   Future<void> close() async {
-    await _statuses.close();
     await _clients.close();
+    await super.close();
   }
 }
 
@@ -255,32 +269,28 @@ void main() {
       addTearDown(client.close);
 
       final browser = FakeBrowser();
-      final conn = HostConnection(
-        client: client,
-        isLocal: false,
-        kind: HostKind.computer,
-        hostId: HostRef.thisComputer.id,
-        hasDsh: true,
-      );
-
+      final link = _StubHostLink(client, hasDsh: false);
+      addTearDown(link.close);
       final container = ProviderContainer(
         overrides: [
           defaultHostProvider.overrideWithValue(HostRef.thisComputer),
           localConnectionProvider.overrideWith(NoConnection.new),
           accountBrowserProvider.overrideWithValue(browser),
-          remoteConnectionProvider(HostRef.thisComputer).overrideWith(() => _FixedRemoteConnection(HostRef.thisComputer, conn)),
+          hostLinkProvider(HostRef.thisComputer).overrideWithValue(link),
+          settingsProvider.overrideWith(FakeSettings.new),
         ],
       );
       addTearDown(container.dispose);
 
       container.listen(accountProvider, (_, _) {});
       await _flush();
-      expect(container.read(accountProvider).phase, AccountPhase.signedOut);
-      expect(container.read(accountProvider).connected, isTrue);
+      expect(link.wakes, 0);
+      expect(container.read(accountProvider).connected, isFalse);
 
       final signInFuture = container.read(accountProvider.notifier).signIn(brightness: Brightness.light);
       await _flush();
 
+      expect(link.wakes, 1);
       final startCall = carrier.rpcCalls.firstWhere((c) => c.$1 == 'account/startSignIn');
       expect(startCall.$2['callbackOrigin'], 'http://127.0.0.1:46234');
       expect(startCall.$2['loginSource'], 'web');
@@ -306,6 +316,23 @@ void main() {
       await _flush();
       expect(container.read(accountProvider).phase, AccountPhase.signedIn);
       expect(container.read(accountProvider).profile?.name, '桌面用户');
+    });
+
+    test('a desktop start failure is reported without waiting for a future account API', () async {
+      final container = ProviderContainer(
+        overrides: [
+          defaultHostProvider.overrideWithValue(HostRef.thisComputer),
+          accountApiProvider.overrideWithValue(null),
+          accountEngineStarterProvider.overrideWithValue(
+            () async => throw const DshTransportException('start refused'),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final attempt = container.read(accountProvider.notifier).signIn();
+      expect(await attempt.timeout(const Duration(seconds: 1)), SignInResult.failed);
+      expect(container.read(accountProvider).failure?.kind, SignInFailureKind.engine);
+      expect(container.read(accountProvider).failure?.message, contains('start refused'));
     });
 
     test('agents-only computer (hasDsh=false) does not expose accountApi and uninstalled DSH fails fast', () async {
@@ -380,6 +407,43 @@ void main() {
       expect(remoteCarrier.rpcCalls, isEmpty);
     });
 
+    test('desktop clear waits for pending writes and blocks client publication during deletion', () async {
+      final carrier = _LoopbackDshCarrier(49567)..setGate = Completer<void>();
+      final client = DshClient.withCarrier(carrier);
+      final link = _StubHostLink(client);
+      final settings = _DelayedClear();
+      final container = ProviderContainer(
+        overrides: [
+          defaultHostProvider.overrideWithValue(HostRef.thisComputer),
+          settingsProvider.overrideWith(() => settings),
+          hostLinkProvider(HostRef.thisComputer).overrideWithValue(link),
+        ],
+      );
+      addTearDown(client.close);
+      addTearDown(link.close);
+      addTearDown(container.dispose);
+      container.listen(accountProvider, (_, _) {});
+      await container.read(remoteConnectionProvider(HostRef.thisComputer).future);
+      await settings.setApiKey('test');
+      await _flush();
+      final clearing = container.read(accountProvider.notifier).clearDesktopApiKey();
+      await _flush();
+      final calls = carrier.rpcCalls.map((c) => c.$1).where((name) => name.startsWith('credentials/'));
+      expect(calls, ['credentials/set']);
+      carrier.setGate!.complete();
+      await settings.deleting.future.timeout(const Duration(seconds: 2));
+      expect(calls, ['credentials/set', 'credentials/unset']);
+      link._clients.add(client);
+      await _flush();
+      expect(calls, ['credentials/set', 'credentials/unset']);
+      settings.deleted.complete();
+      await clearing;
+      await _flush();
+      expect(container.read(settingsProvider).apiKey, isEmpty);
+      expect(calls, ['credentials/set', 'credentials/unset']);
+      expect(link.wakes, 0);
+    });
+
     test('syncs DeepSeek API Key to thisComputer DSH and never pushes it to remote computers', () async {
       final localCarrier = _LoopbackDshCarrier(49567);
       final localClient = DshClient.withCarrier(localCarrier, muxOptions: const MuxOptions(retryCaps: [Duration.zero]));
@@ -420,7 +484,8 @@ void main() {
       expect(localCarrier.rpcCalls.last.$2, {'ref': 'DEEPSEEK_API_KEY', 'value': 'sk-desktop-sync-key-1234567890'});
       expect(remoteCarrier.rpcCalls, isEmpty);
 
-      await container.read(settingsProvider.notifier).setApiKey('');
+      await container.read(accountProvider.notifier).clearDesktopApiKey();
+      expect(container.read(settingsProvider).apiKey, isEmpty);
       await _flush();
       expect(localCarrier.rpcCalls, hasLength(2));
       expect(localCarrier.rpcCalls.last.$1, 'credentials/unset');

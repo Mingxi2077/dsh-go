@@ -19949,6 +19949,48 @@ abstract class L10n {
   /// **'关闭'**
   String get desktopClose;
 
+  /// No description provided for @desktopTrayMemory.
+  ///
+  /// In zh, this message translates to:
+  /// **'窗口内存'**
+  String get desktopTrayMemory;
+
+  /// No description provided for @desktopTrayInstant.
+  ///
+  /// In zh, this message translates to:
+  /// **'极速恢复'**
+  String get desktopTrayInstant;
+
+  /// No description provided for @desktopTraySmart.
+  ///
+  /// In zh, this message translates to:
+  /// **'智能释放 · 10 分钟'**
+  String get desktopTraySmart;
+
+  /// No description provided for @desktopTrayEco.
+  ///
+  /// In zh, this message translates to:
+  /// **'极致省内存'**
+  String get desktopTrayEco;
+
+  /// No description provided for @desktopTrayInstantDescription.
+  ///
+  /// In zh, this message translates to:
+  /// **'窗口常驻内存，随时快速恢复。'**
+  String get desktopTrayInstantDescription;
+
+  /// No description provided for @desktopTraySmartDescription.
+  ///
+  /// In zh, this message translates to:
+  /// **'收进托盘 10 分钟后释放窗口内存。'**
+  String get desktopTraySmartDescription;
+
+  /// No description provided for @desktopTrayEcoDescription.
+  ///
+  /// In zh, this message translates to:
+  /// **'立即释放窗口内存，再次打开需要稍等。'**
+  String get desktopTrayEcoDescription;
+
   /// No description provided for @desktopRecent.
   ///
   /// In zh, this message translates to:
@@ -20498,7 +20540,7 @@ abstract class L10n {
   /// No description provided for @desktopCloseToTrayHint.
   ///
   /// In zh, this message translates to:
-  /// **'主机继续在后台运行，从托盘可随时重新打开；关闭后点窗口关闭键会直接退出'**
+  /// **'收进托盘后主机继续运行。关闭此选项，关窗时将一并退出主机。'**
   String get desktopCloseToTrayHint;
 
   /// No description provided for @desktopFeelSoundsHint.
@@ -20582,7 +20624,7 @@ abstract class L10n {
   /// No description provided for @desktopAutoStartHint.
   ///
   /// In zh, this message translates to:
-  /// **'登录 Windows 时自动启动并最小化到系统托盘，保持本机主机随时在线'**
+  /// **'登录 Windows 时在系统托盘启动主机，无需打开窗口。'**
   String get desktopAutoStartHint;
 
   /// No description provided for @desktopReopenWizard.
@@ -45074,7 +45116,7 @@ abstract class L10n {
   /// No description provided for @remoteDirectoryPickerTitle.
   ///
   /// In zh, this message translates to:
-  /// **'选择文件夹'**
+  /// **'从系统文件管理器选择'**
   String get remoteDirectoryPickerTitle;
 
   /// No description provided for @remoteDirectoryChoose.

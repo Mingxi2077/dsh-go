@@ -337,6 +337,28 @@ void main() {
       });
     }
 
+    for (final replace in [false, true]) {
+      test('retiring an API during preparation interrupts its run (replace: $replace)', () async {
+        final pending = Completer<AccountView>();
+        final api = FakeAccountApi()..onStart = () => pending.future;
+        final c = _container(api: api);
+        await _flush();
+        final first = _account(c).signIn();
+        await _flush();
+        final replacement = FakeAccountApi();
+        c.read(apiSwitchProvider.notifier).set(replace ? replacement : null);
+        expect(await first.timeout(const Duration(seconds: 1)), SignInResult.failed);
+        expect(_state(c).failure?.kind, SignInFailureKind.interrupted);
+        if (!replace) c.read(apiSwitchProvider.notifier).set(replacement);
+        final next = _account(c).signIn();
+        pending.complete(signedOutView());
+        await _flush();
+        expect(_state(c).signingIn, isTrue);
+        await _account(c).cancel();
+        expect(await next, SignInResult.cancelled);
+      });
+    }
+
     test('the engine going away mid-attempt interrupts the sign-in', () async {
       final api = FakeAccountApi();
       final c = _container(api: api);

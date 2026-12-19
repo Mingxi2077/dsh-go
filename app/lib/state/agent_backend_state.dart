@@ -261,7 +261,8 @@ final activeHostHasNativeDshProvider = Provider<bool>((ref) {
       final connHasDsh = ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh));
       if (connHasDsh == true) return true;
     }
-    return hostHasNativeDsh(connectionHasDsh: ref.watch(dshPresenceProvider).value?.installed);
+    final presence = ref.watch(dshPresenceProvider).value;
+    return hostHasNativeDsh(connectionHasDsh: presence == null ? null : presence.installed || presence.running);
   }
   return hostHasNativeDsh(
     connectionHasDsh: ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh)),
@@ -293,9 +294,24 @@ final activeAgentBackendProvider = Provider<String?>((ref) {
   return ref.watch(knownAgentsProvider).firstOrNull?.id;
 });
 
+// A local agent can use a directory without registering it with DSH.
+class AgentFolder extends Notifier<String?> {
+  @override
+  String? build() {
+    ref.watch(activeHostProvider);
+    ref.watch(workspacePrefsProvider.select((p) => p.selected));
+    return null;
+  }
+
+  void select(String path) => state = path;
+}
+
+final agentFolderProvider = NotifierProvider<AgentFolder, String?>(AgentFolder.new);
+
 /// The folder a new agent session starts in: the drawer's workspace, else the
 /// Host's default (null: the Host's home).
 final agentNewChatCwdProvider = Provider<String?>((ref) {
+  if (ref.watch(agentFolderProvider) case final folder?) return folder;
   final workspace = ref.watch(selectedWorkspaceProvider);
   if (workspace != null) return workspace.path;
   // On this computer the connection has no working directory; avoid triggering

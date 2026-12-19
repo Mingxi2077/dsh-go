@@ -26,12 +26,14 @@ import '../../../desktop/platform.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/agent_backend_state.dart';
 import '../../../state/agent_settings_state.dart';
+import '../../../state/hosts_state.dart';
 import '../../../state/session_search.dart' show folderLabel;
 import '../../../state/settings_state.dart';
 import '../../../state/workspaces_state.dart' show selectedWorkspaceProvider, workspaceTitle;
 import '../../remote/agent_engine_bar.dart' show showAgentEngineSheet;
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
+import '../../workspace/directory_picker.dart';
 import '../../workspace/workspace_switcher.dart' show showWorkspaceSheet;
 import '../../workspace/workspaces_page.dart';
 import '../empty_actions.dart';
@@ -118,7 +120,7 @@ class AgentEmptyState extends ConsumerWidget {
     final l10n = context.l10n;
     final compact = DshThemeStyle.of(context).emptyState.layout == ThemeEmptyLayout.compact;
     // Where the session will start, by its folder's name.
-    final workspace = ref.watch(selectedWorkspaceProvider);
+    final workspace = ref.watch(agentFolderProvider) == null ? ref.watch(selectedWorkspaceProvider) : null;
     final folder = workspace != null
         ? workspaceTitle(workspace)
         : folderLabel(ref.watch(agentNewChatCwdProvider)) ?? l10n.viewEmptyHostDefaultDirectory;
@@ -127,10 +129,20 @@ class AgentEmptyState extends ConsumerWidget {
     final controls = ref.watch(agentChatControlsProvider).view;
     final modes = controls.capabilities.modes;
     final mode = modes.where((m) => m.id == controls.mode).firstOrNull?.label ?? l10n.commonDefault;
-    void pickFolder() => showWorkspaceSheet(
-      context,
-      onManage: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const WorkspacesPage())),
-    );
+    Future<void> pickFolder() async {
+      if (ref.read(activeHostProvider).isThisComputer) {
+        final path = await showDirectoryPicker(context);
+        if (context.mounted && path != null && ref.read(activeHostProvider).isThisComputer) {
+          ref.read(agentFolderProvider.notifier).select(path);
+        }
+        return;
+      }
+      await showWorkspaceSheet(
+        context,
+        onManage: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const WorkspacesPage())),
+      );
+    }
+
     final options = Wrap(
       alignment: DshThemeStyle.of(context).emptyState.layout == ThemeEmptyLayout.editorial
           ? WrapAlignment.start

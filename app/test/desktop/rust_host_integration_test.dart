@@ -32,6 +32,7 @@ void main() {
   String? renderMode;
   late bool legacy;
   late bool ownsTray;
+  late bool autoStart;
   String? runningProgram;
   String? hostResponse;
   late int registerStatus;
@@ -55,6 +56,7 @@ void main() {
     pendingAction = focusAction = renderMode = null;
     legacy = false;
     ownsTray = true;
+    autoStart = false;
     runningProgram = null;
     hostResponse = null;
     registerStatus = 200;
@@ -72,6 +74,7 @@ void main() {
         if (request.method == 'POST') {
           final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
           registrations.add(body);
+          if (body['action'] == 'autostart' && registerStatus == 200) autoStart = body['on'] as bool;
           if (body['action'] == 'take-tray-action') {
             final action = focusAction;
             await beforeRegisterReply?.call();
@@ -91,6 +94,7 @@ void main() {
                   'version': '2.1.2',
                   'engine': 'rust',
                   'trayOwned': ownsTray,
+                  'autostart': {'supported': true, 'on': autoStart},
                   if (request.method == 'POST') 'pendingTrayAction': pendingAction,
                   'executable': runningProgram ?? executable.resolveSymbolicLinksSync(),
                 }),
@@ -707,7 +711,120 @@ void main() {
     expect(calls, containsAllInOrder(['saved', 'destroy', 'exit 0']));
   });
 
-  test('Rust ownership skips trayInit and flushes drafts and bounds before process exit', () async {
+  test('legacy Node still reads and writes the Runner login item', () async {
+    await initWindow();
+    legacy = true;
+    endpoint = {'url': 'http://127.0.0.1:${server.port}', 'token': 'fixture'};
+    await connected(createHost());
+    expect(window.hostOwnsTray.value, isFalse);
+    expect(calls, contains('getAutoStart'));
+    expect(await window.setAutoStart(false), isTrue);
+    expect(calls, contains('setAutoStart'));
+    expect(window.autoStart.value, isFalse);
+  }, skip: !Platform.isWindows);
+
+  test('visible Rust stop offers manual retry but never creates a Runner login item', () async {
+    await initWindow();
+    final host = createHost();
+    final container = await connected(host);
+    messenger.setMockMethodCallHandler(manager, (call) async => call.method == 'isVisible');
+    File('${host.place.data.path}/stopped.json').writeAsStringSync('{}');
+    await disconnect();
+    await waitFor(container, (state) => state.phase == ThisComputerPhase.failed);
+    await expectLater(container.read(localComputerProvider.notifier).place(), throwsA(isA<LocalHostException>()));
+    expect(await window.setAutoStart(true), isFalse);
+    expect(calls, isNot(contains('getAutoStart')));
+    expect(calls, isNot(contains('setAutoStart')));
+    expect(calls, isNot(contains('destroy')));
+  });
+
+  final rustBinary = Platform.environment['DSH_TEST_RUST_HOST'];
+  test('isolated Rust daemon explicit stop closes the hidden UI over the live SSE watch', () async {
+    await initWindow();
+    executable = File(rustBinary!).copySync('${home.path}/dsh-agent-host.exe');
+    File('${home.path}/desktop ui.exe').createSync();
+    final host = createHost();
+    final container = ProviderContainer(
+      overrides: [
+        localHostProvider.overrideWithValue(host),
+        localComputerProvider.overrideWith(() => LocalComputerController(window: window)),
+      ],
+    );
+    addTearDown(() async {
+      container.dispose();
+      if (File('${host.place.data.path}/host.json').existsSync()) await host.stop();
+    });
+    await waitFor(container, (state) => state.phase == ThisComputerPhase.ready);
+    expect(window.hostOwnsTray.value, isTrue);
+    window.close();
+    await pumpEventQueue();
+    expect(closed.isCompleted, isFalse);
+    final result = await Process.run(executable.path, ['stop', '--data', host.place.data.path]);
+    expect(result.exitCode, 0);
+    await closed.future.timeout(const Duration(seconds: 3));
+    expect(File('${host.place.data.path}/stopped.json').existsSync(), isTrue);
+    expect(File('${host.place.data.path}/host.json').existsSync(), isFalse);
+    expect(calls, containsAllInOrder(['hide', 'isVisible', 'destroy', 'exit 0']));
+    expect(calls, isNot(contains('trayInit')));
+  }, skip: !Platform.isWindows || rustBinary == null);
+
+  test('Host status, settings, focus and writes share autostart without using the Runner', () async {
+    await initWindow();
+    autoStart = true;
+    await connected(createHost());
+    expect(window.autoStart.value, isTrue);
+    autoStart = false;
+    await window.onWindowFocus();
+    expect(window.autoStart.value, isFalse);
+    expect(await window.setAutoStart(true), isTrue);
+    expect(registrations.last, {'action': 'autostart', 'on': true});
+    expect(autoStart, isTrue);
+    autoStart = false;
+    await window.refreshHostAutoStart();
+    expect(window.autoStart.value, isFalse);
+    registerStatus = 500;
+    expect(await window.setAutoStart(true), isFalse);
+    expect(window.autoStart.value, isFalse);
+    expect(calls, isNot(contains('getAutoStart')));
+    expect(calls, isNot(contains('setAutoStart')));
+  });
+
+  for (final mode in [TrayCloseMode.instant, TrayCloseMode.smart]) {
+    test('native Quit exits hidden ${mode.name} UI without retrying discovery or stopping twice', () async {
+      await initWindow();
+      expect(window.trayCloseMode.value, TrayCloseMode.smart);
+      final host = createHost();
+      final container = await connected(host);
+      await window.setTrayCloseMode(mode);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('desktop.tray_close_mode'), mode.name);
+      window.onBeforeQuit = () async => calls.add('stop');
+      window.close();
+      await pumpEventQueue();
+      expect(calls, contains('hide'));
+      expect(calls, isNot(contains('destroy')));
+      File('${host.place.data.path}/stopped.json').writeAsStringSync('{}');
+      await disconnect();
+      await closed.future.timeout(const Duration(seconds: 2));
+      await container.read(localComputerProvider.notifier).retry().timeout(const Duration(seconds: 1));
+      expect(calls.where((c) => c == 'GET /dsh-go/v1/host'), hasLength(1));
+      expect(calls, isNot(contains('stop')));
+      expect(calls, isNot(contains('trayInit')));
+      expect(calls, containsAllInOrder(['getBounds', 'destroy', 'exit 0']));
+    });
+  }
+
+  test('smart tells Rust to skip the exiting UI before destroying the window', () async {
+    await initWindow();
+    await connected(createHost());
+    window.debugTrayReleaseDelay = const Duration(milliseconds: 5);
+    window.close();
+    await closed.future.timeout(const Duration(seconds: 2));
+    expect(registrations.last, {'action': 'ui-exiting', 'pid': pid});
+    expect(calls.lastIndexOf('POST /dsh-go/v1/host'), lessThan(calls.indexOf('destroy')));
+  });
+
+  test('eco skips trayInit and flushes drafts and bounds before process exit', () async {
     final host = createHost();
     running(host);
     final container = ProviderContainer(
@@ -721,9 +838,11 @@ void main() {
     final controller = container.read(thisComputerProvider.notifier) as LocalComputerController;
     await controller.place();
     container.read(draftStoreProvider.notifier).save('chat', 'unsent', []);
+    await window.setTrayCloseMode(TrayCloseMode.eco);
     window.onBeforeQuit = () async => calls.add('stop');
     window.onWindowClose();
     await closed.future;
+    expect(registrations.last, {'action': 'ui-exiting', 'pid': pid});
     expect(calls, isNot(contains('trayInit')));
     expect(calls, isNot(contains('stop')));
     expect(calls, containsAllInOrder(['hide', 'destroy', 'exit 0']));

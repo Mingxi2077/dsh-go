@@ -37,11 +37,17 @@ void _toast(ScaffoldMessengerState? messenger, String text, {String? undoLabel, 
 }
 
 /// 「对话列表」: the sheet, then what was picked in it.
-Future<void> openDrawerViewOptions(BuildContext context, WidgetRef ref, {VoidCallback? onClose}) async {
+Future<void> openDrawerViewOptions(
+  BuildContext context,
+  WidgetRef ref, {
+  VoidCallback? onClose,
+  VoidCallback? onArchived,
+}) async {
   final action = await showDrawerViewSheet(context);
   if (!context.mounted || action == null) return;
   switch (action) {
     case DrawerViewAction.archived:
+      if (onArchived != null) return onArchived();
       final sessionId = await showSessionSearch(context, archivedOnly: true);
       if (sessionId == null || !context.mounted) return;
       ref.read(currentSessionProvider.notifier).select(sessionId);

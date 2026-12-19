@@ -30,6 +30,28 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  testWidgets('live Web with a failed probe is not counted or shown as ready', (tester) async {
+    useDesktop(tester, const Size(1180, 760));
+    final dsh = DshPresence.fromJson({
+      'installed': true,
+      'running': true,
+      'probeFailed': true,
+      'port': null,
+      'token': null,
+    });
+    expect(dsh.running, isTrue);
+    expect(dsh.usable, isFalse);
+    await tester.pumpWidget(
+      desktopApp(
+        overrides: desktopOverrides(firstRunDone: false, dsh: dsh, agents: const []),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(appL10n.commonEngineUnreachable), findsOneWidget);
+    expect(find.text(appL10n.desktopDshRunning), findsNothing);
+    expect(find.text(appL10n.desktopScanSummaryReady(1)), findsNothing);
+  });
+
   testWidgets('4-step setup wizard previews theme live, allows stepping back, and summarizes choices', (tester) async {
     useDesktop(tester, const Size(1180, 760));
     AppLocale.use(AppLocale.zhCN);

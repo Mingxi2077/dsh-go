@@ -25,6 +25,8 @@ import 'platform.dart';
 import 'window_controls.dart';
 import 'windows_channel.dart';
 
+enum TrayCloseMode { instant, smart, eco }
+
 class DesktopWindow with WindowListener, TrayListener implements WindowControls {
   DesktopWindow._();
 
@@ -37,10 +39,12 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     return overlap.width >= 120 && overlap.height >= 60 && title.height >= 24;
   }
 
+  static const uiExitTimeout = Duration(milliseconds: 250);
   static const minimumSize = Size(880, 600);
   static const _defaultSize = Size(1180, 760);
   static const _trayIcon = 'desktop/app_icon.ico';
   static const _closeToTrayKey = 'desktop.close_to_tray';
+  static const _trayCloseModeKey = 'desktop.tray_close_mode';
   static const _boundsKey = 'desktop.window_bounds';
   static const _maximizedKey = 'desktop.window_maximized';
   static const _windowsChannel = windowsChannel;
@@ -55,9 +59,20 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
 
   /// Closing the window hides it to the tray (设置). Off, closing quits.
   final closeToTray = ValueNotifier(true);
+  final trayCloseMode = ValueNotifier(TrayCloseMode.smart);
+  final hostOwnsTray = ValueNotifier(false);
+  final hiddenToTray = ValueNotifier(false);
+  Future<void> Function()? _uiExiting;
+  Timer? _releaseTimer;
+
+  @visibleForTesting
+  Duration debugTrayReleaseDelay = const Duration(minutes: 10);
 
   /// Launch minimized to the system tray on Windows sign-in (HKCU Run).
   final autoStart = ValueNotifier(false);
+  Future<bool> Function(bool?)? _hostAutoStart;
+  bool _runnerAutoStart = true;
+  int _autoStartRequest = 0;
 
   final _pairRequests = StreamController<void>.broadcast();
   final _updateCheckRequests = StreamController<void>.broadcast();
@@ -124,7 +139,10 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     if (!isDesktop) return;
     final prefs = _prefs = await SharedPreferences.getInstance();
     closeToTray.value = prefs.getBool(_closeToTrayKey) ?? true;
-    await _syncAutoStart();
+    final mode = prefs.getString(_trayCloseModeKey);
+    trayCloseMode.value = TrayCloseMode.values.where((m) => m.name == mode).firstOrNull ?? TrayCloseMode.smart;
+    _runnerAutoStart = !deferTray;
+    if (!deferTray) await _syncAutoStart();
     // Resolve startup language before creating the tray menu so English systems never start with Chinese labels.
     AppLocale.use(
       AppLocale.resolve(AppLanguageController.initial.locale, WidgetsBinding.instance.platformDispatcher.locales),
@@ -152,6 +170,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
       },
     );
     isMaximized.value = !startMinimized && maximized;
+    hiddenToTray.value = startMinimized;
     _deferredMinimized = startMinimized;
     if (!deferTray) await _useFlutterTray();
   }
@@ -167,15 +186,28 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     required Future<void> Function() flushDrafts,
     Future<void> Function(Map<String, String>)? updateMenu,
     Future<String?> Function()? takeAction,
+    Future<void> Function()? uiExiting,
+    bool runnerAutoStart = true,
+    bool? initialAutoStart,
+    Future<bool> Function(bool?)? hostAutoStart,
   }) async {
     if (_quitting) return;
+    _autoStartRequest++;
+    final wasRunner = _runnerAutoStart;
+    _runnerAutoStart = runnerAutoStart && !hostOwnsTray && hostAutoStart == null;
+    _hostAutoStart = hostAutoStart;
+    if (initialAutoStart != null) autoStart.value = initialAutoStart;
+    this.hostOwnsTray.value = hostOwnsTray;
     _flushDrafts = hostOwnsTray ? flushDrafts : null;
     _updateHostTray = hostOwnsTray ? updateMenu : null;
     _takeHostAction = hostOwnsTray ? takeAction : null;
+    _uiExiting = hostOwnsTray ? uiExiting : null;
     if (hostOwnsTray) {
       _deferredMinimized = false;
       await _destroyTray();
     } else {
+      _cancelRelease();
+      if (_runnerAutoStart && !wasRunner) await _syncAutoStart();
       await _useFlutterTray();
     }
   }
@@ -185,7 +217,31 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     await _prefs?.setBool(_closeToTrayKey, value);
   }
 
+  Future<void> setTrayCloseMode(TrayCloseMode mode) async {
+    trayCloseMode.value = mode;
+    await _prefs?.setString(_trayCloseModeKey, mode.name);
+  }
+
+  Future<void> refreshHostAutoStart() async {
+    if (_hostAutoStart != null) await _requestAutoStart(null);
+  }
+
+  Future<bool> _requestAutoStart(bool? value) async {
+    final request = ++_autoStartRequest;
+    try {
+      final enabled = await _hostAutoStart!(value);
+      if (request != _autoStartRequest) return false;
+      autoStart.value = enabled;
+      return value == null || enabled == value;
+    } on Object catch (error) {
+      debugPrint('Host auto-start: $error');
+      return false;
+    }
+  }
+
   Future<bool> setAutoStart(bool value) async {
+    if (_hostAutoStart != null) return _requestAutoStart(value);
+    if (!_runnerAutoStart) return false;
     if (!Platform.isWindows) {
       autoStart.value = value;
       return true;
@@ -240,18 +296,62 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     }
   }
 
-  /// A host-owned tray can relaunch the UI without retaining a hidden Flutter process.
   @override
   void close() {
-    if (closeToTray.value && _trayReady) {
+    if (_quitting) return;
+    if (!closeToTray.value) {
+      unawaited(quit());
+    } else if (_trayReady) {
+      hiddenToTray.value = true;
       unawaited(windowManager.hide());
+    } else if (!hostOwnsTray.value || trayCloseMode.value == TrayCloseMode.eco) {
+      unawaited(_exit(keepHost: hostOwnsTray.value));
     } else {
-      unawaited(_exit(keepHost: closeToTray.value && _flushDrafts != null));
+      _cancelRelease();
+      hiddenToTray.value = true;
+      if (trayCloseMode.value == TrayCloseMode.smart) {
+        late final Timer timer;
+        _releaseTimer = timer = Timer(debugTrayReleaseDelay, () async {
+          final visible = await windowManager.isVisible();
+          // Focus or another close can supersede even an already firing timer.
+          if (timer != _releaseTimer) return;
+          _releaseTimer = null;
+          if (visible) {
+            _restored();
+          } else {
+            await _exit(keepHost: true);
+          }
+        });
+      }
+      unawaited(Future.wait([windowManager.hide(), _saveNow(), _flushDrafts!()]));
     }
   }
 
+  void _cancelRelease() {
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
+  }
+
+  @override
+  void onWindowEvent(String eventName) {
+    if (eventName == 'show') _restored();
+  }
+
+  @override
+  void onWindowRestore() => _restored();
+
+  void _restored() {
+    _cancelRelease();
+    if (!_quitting) hiddenToTray.value = false;
+  }
+
+  Future<bool> hiddenWithHostTray() async => hostOwnsTray.value && !await windowManager.isVisible();
+
+  Future<void> exitAfterHostStop() => _exit(keepHost: true);
+
   /// Shows the window and brings it to the front, from the tray or a second start.
   Future<void> bringForward() async {
+    _restored();
     if (await windowManager.isMinimized()) await windowManager.restore();
     await windowManager.show();
     await windowManager.focus();
@@ -262,6 +362,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   Future<void> _exit({required bool keepHost}) async {
     if (_quitting) return;
     _quitting = true;
+    _cancelRelease();
     Future<void> step(Future<void> Function() action, [Duration timeout = const Duration(seconds: 2)]) async {
       try {
         await action().timeout(timeout);
@@ -271,6 +372,15 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     }
 
     try {
+      final notify = _uiExiting;
+      if (keepHost && notify != null) {
+        // The host must stop reusing this HWND before the first shutdown await.
+        try {
+          await notify().timeout(uiExitTimeout);
+        } catch (_) {
+          // Older hosts do not support the hand-off. Never hold up exit.
+        }
+      }
       await Future.wait([step(windowManager.hide), step(_saveNow), if (_flushDrafts case final flush?) step(flush)]);
       await step(_destroyTray);
       // WM_QUIT can end the process as soon as destroy runs. Only explicit quit/update stops the host.
@@ -468,15 +578,19 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
 
   @override
   Future<void> onWindowFocus() async {
+    _restored();
     final take = _takeHostAction;
-    if (_quitting || take == null || identical(take, _takingAction)) return;
+    if (_quitting || (take != null && identical(take, _takingAction))) return;
+    if (take == null) return refreshHostAutoStart();
     // A replacement connection must not wait for, or consume, the previous reply.
     _takingAction = take;
+    final refresh = refreshHostAutoStart();
     try {
       final action = await take();
       if (identical(take, _takeHostAction) && action != null && action.isNotEmpty) handleHostTrayAction(action);
     } finally {
       if (identical(take, _takingAction)) _takingAction = null;
+      await refresh;
     }
   }
 
@@ -519,6 +633,13 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   void debugReset() {
     _saveBounds?.cancel();
     _saveBounds = null;
+    _cancelRelease();
+    debugTrayReleaseDelay = const Duration(minutes: 10);
+    trayCloseMode.value = TrayCloseMode.smart;
+    hostOwnsTray.value = false;
+    _runnerAutoStart = true;
+    _hostAutoStart = null;
+    _autoStartRequest++;
     _prefs = null;
     _pairPending = false;
     _updateCheckPending = false;
@@ -535,6 +656,8 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     _flushDrafts = null;
     _updateHostTray = null;
     _takeHostAction = _takingAction = null;
+    _uiExiting = null;
+    hiddenToTray.value = false;
     _deferredMinimized = false;
     debugUseNativeWindowsTray = null;
     debugExit = exit;

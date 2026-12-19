@@ -101,6 +101,27 @@ void main() {
     }
   }
 
+  test('cold failure settles existing and future waiters; retry creates a fresh wait', () async {
+    addTearDown(() => home.deleteSync());
+    final host = _RestartingHost(home, AgentHostPlace(port: 1, token: 'fixture'))..attempts = 1;
+    final container = ProviderContainer(overrides: [localHostProvider.overrideWithValue(host)]);
+    addTearDown(container.dispose);
+    final controller = container.read(localComputerProvider.notifier);
+    final first = controller.place();
+    const error = SocketException('failed cold');
+    host.failed.completeError(error);
+    await expectLater(first.timeout(const Duration(seconds: 1)), throwsA(same(error)));
+    await expectLater(controller.place(), throwsA(same(error)));
+    expect(container.read(localComputerProvider).phase, ThisComputerPhase.failed);
+    final retry = controller.retry();
+    final second = controller.place();
+    expect(second, isNot(same(first)));
+    const refusal = DshHttpException(400, 'registration denied');
+    host.resumed.completeError(refusal);
+    await expectLater(second, throwsA(same(refusal)));
+    await retry;
+  });
+
   test('all place waiters survive a failed attempt after the gateway watch ends', () async {
     addTearDown(() => home.deleteSync());
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

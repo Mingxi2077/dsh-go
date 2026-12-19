@@ -384,6 +384,31 @@ void main() {
       }
     });
 
+    testWidgets('Rust settings refresh autostart and only show release modes for close-to-tray', (tester) async {
+      useDesktop(tester, const Size(1180, 760));
+      final window = DesktopWindow.instance;
+      window.debugReset();
+      addTearDown(window.debugReset);
+      await window.setHostTray(true, flushDrafts: () async {}, hostAutoStart: (on) async => on ?? true);
+      await tester.pumpWidget(desktopApp(overrides: desktopOverrides()));
+      await _settle(tester);
+      expect(window.autoStart.value, isFalse);
+      await _command(tester, LogicalKeyboardKey.comma);
+      expect(window.autoStart.value, isTrue);
+      final scroll = find.descendant(of: find.byType(SettingsScreen), matching: find.byType(Scrollable)).first;
+      final modes = find.byKey(const ValueKey('settings-tray-close-mode'));
+      await tester.scrollUntilVisible(modes, 200, scrollable: scroll);
+      await tester.ensureVisible(modes);
+      await _settle(tester);
+      expect(find.text('智能释放 · 10 分钟'), findsOneWidget);
+      await tester.tap(find.text('极速恢复'));
+      await _settle(tester);
+      expect(window.trayCloseMode.value, TrayCloseMode.instant);
+      await window.setCloseToTray(false);
+      await tester.pump();
+      expect(modes, findsNothing);
+    });
+
     testWidgets('SettingsScreen & InterfacePage on desktop hide mobile-only controls and expose close-to-tray', (
       tester,
     ) async {
@@ -420,6 +445,7 @@ void main() {
       await _settle(tester, 5);
       expect(find.text('关闭窗口时收进托盘'), findsOneWidget);
       expect(DesktopWindow.instance.closeToTray.value, isTrue);
+      expect(find.byKey(const ValueKey('settings-tray-close-mode')), findsNothing);
       await tester.tap(closeToTray);
       await _settle(tester, 10);
       expect(DesktopWindow.instance.closeToTray.value, isFalse);

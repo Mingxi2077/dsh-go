@@ -52,3 +52,72 @@ $expected = @(
 if (($stops -join '|') -cne ($expected -join '|')) { throw "Wrong stop arguments: $stops" }
 if (($kills -join ',') -ne '12') { throw "Wrong remaining PIDs: $kills" }
 'PASS: Pascal string, PowerShell syntax, 4 targeted stops, unrelated/reused PID excluded, 1 forced exit'
+
+# Check the actual Pascal branches in both preprocessor variants. The in-memory
+# Run values below never call the registry provider or execute an uninstaller.
+function Assert-Pascal([string]$source, [string]$fragment) {
+  $expected = ($fragment -replace '\s+', ' ').Trim()
+  if (-not ($source -replace '\s+', ' ').Contains($expected)) { throw "Missing Pascal: $expected" }
+}
+Assert-Pascal $iss 'var SavedRunner: String; RestoreRunner: Boolean;'
+Assert-Pascal $iss @'
+function OwnRunner(Value: String): Boolean;
+var AppExe: String;
+begin
+  AppExe := ExpandConstant('{app}\dsh_go.exe');
+  Value := Trim(Value);
+  Result := (CompareText(Value, '"' + AppExe + '" --minimized') = 0) or
+            (CompareText(Value, '"' + AppExe + '"') = 0) or
+            ((Pos(' ', AppExe) = 0) and ((CompareText(Value, AppExe) = 0) or
+              (CompareText(Value, AppExe + ' --minimized') = 0)));
+end;
+'@
+$event = $iss.Substring($iss.IndexOf('procedure CurUninstallStepChanged('))
+if ($iss -match '(?im)^Root:.*ValueName: "DSHGo".*uninsdeletevalue') { throw 'New unconditional Run deletion' }
+foreach ($rust in $false, $true) {
+  $hostCleanup = if ($rust) {
+    'if RegQueryStringValue(HKCU, RunKey, HostName, RunValue) and (CompareText(RunValue, HostCommand) = 0) then RegDeleteValue(HKCU, RunKey, HostName);'
+  } else { '' }
+  $code = $event -replace '(?s)#ifdef RustHost(.*?)#endif', $(if ($rust) { '$1' } else { '' })
+  Assert-Pascal $code 'if CurUninstallStep = usUninstall then begin StopBundledHost(ExpandConstant(''{app}''));'
+  Assert-Pascal $code @"
+    if RegQueryStringValue(HKCU, RunKey, RunnerName, RunValue) then begin
+      if OwnRunner(RunValue) then RegDeleteValue(HKCU, RunKey, RunnerName)
+      else begin SavedRunner := RunValue; RestoreRunner := True; end;
+    end;
+    $hostCleanup
+  end else if CurUninstallStep = usPostUninstall then begin
+    if RestoreRunner and not RegValueExists(HKCU, RunKey, RunnerName) then
+      if not RegWriteStringValue(HKCU, RunKey, RunnerName, SavedRunner) then
+        RaiseException('Cannot restore ' + RunnerName);
+  end;
+end;
+"@
+}
+$appExe = 'C:\Apps\DSH\dsh_go.exe'
+$own = '"' + $appExe + '" --minimized'
+$ownCommands = @($own, ('"' + $appExe + '"'), $appExe, ($appExe + ' --minimized'))
+$other = '  "D:\Other App\dsh_go.exe" --minimized  '
+$replacement = '"E:\Node\dsh_go.exe"'
+foreach ($case in @(
+  @{ Before = $other; Legacy = $true; Expected = $other },
+  @{ Before = $other; Legacy = $false; Expected = $other },
+  @{ Before = $other; Legacy = $true; During = $replacement; Expected = $replacement },
+  @{ Before = $own; Legacy = $true; Expected = $null },
+  @{ Before = $own; Legacy = $false; Expected = $null },
+  @{ Before = $appExe.ToUpperInvariant(); Legacy = $false; Expected = $null },
+  @{ Before = $replacement; Legacy = $true; Expected = $replacement },
+  @{ Before = ''; Legacy = $true; Expected = '' },
+  @{ Before = $null; Legacy = $true; Expected = $null }
+)) {
+  # Old installation, same-AppId upgrade, then a possible takeover.
+  $run = @{ DSHGo = $own }
+  if ($null -eq $case.Before) { $run.Remove('DSHGo') } else { $run.DSHGo = $case.Before }
+  $save = $run.ContainsKey('DSHGo') -and $run.DSHGo.Trim() -notin $ownCommands
+  if ($save) { $original = $run.DSHGo } else { $run.Remove('DSHGo') }
+  if ($case.Legacy) { $run.Remove('DSHGo') }
+  if ($case.During) { $run.DSHGo = $case.During }
+  if ($save -and !$run.ContainsKey('DSHGo')) { $run.DSHGo = $original }
+  if ($case.Expected -cne $run.DSHGo) { throw 'Wrong post-uninstall Run ownership' }
+}
+'PASS: Pascal uninstall branches (Node/Rust), 9 simulated Run ownership cases, no registry access'

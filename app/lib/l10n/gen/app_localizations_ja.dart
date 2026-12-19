@@ -10849,6 +10849,27 @@ class L10nJa extends L10n {
   String get desktopClose => '閉じる';
 
   @override
+  String get desktopTrayMemory => 'ウィンドウのメモリ使用';
+
+  @override
+  String get desktopTrayInstant => 'すぐに再開';
+
+  @override
+  String get desktopTraySmart => '自動解放 · 10 分';
+
+  @override
+  String get desktopTrayEco => 'メモリ節約';
+
+  @override
+  String get desktopTrayInstantDescription => 'ウィンドウをメモリに保持し、すぐに再開できるようにします。';
+
+  @override
+  String get desktopTraySmartDescription => 'タスクトレイに格納してから 10 分後にウィンドウのメモリを解放します。';
+
+  @override
+  String get desktopTrayEcoDescription => 'ウィンドウのメモリをすぐに解放します。再度開くには少し時間がかかります。';
+
+  @override
   String get desktopRecent => '最近';
 
   @override
@@ -24724,7 +24745,7 @@ class L10nJa extends L10n {
   String get remoteHostedErrDelete => '削除できませんでした。しばらくしてからお試しください';
 
   @override
-  String get remoteDirectoryPickerTitle => 'フォルダを選択';
+  String get remoteDirectoryPickerTitle => 'システムのファイルマネージャーで選択';
 
   @override
   String get remoteDirectoryChoose => '選択';

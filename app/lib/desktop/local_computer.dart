@@ -109,6 +109,7 @@ class LocalHost {
   bool get _stopped => _engine != 'node' && File('${place.data.path}/stopped.json').existsSync();
   bool hostOwnsTray = false;
   String? _pendingTrayAction;
+  bool? _autoStart;
 
   String _entry(AgentHostInstalled installed) =>
       '${place.root.path}/host/versions/${installed.hash}/bin/dsh-go-agents.js';
@@ -122,6 +123,7 @@ class LocalHost {
     _discoveredProgram = null;
     hostOwnsTray = false;
     _pendingTrayAction = null;
+    _autoStart = null;
     if (rust != null) {
       _started = null;
       return _ensureRust(rust, reconnect);
@@ -263,6 +265,7 @@ class LocalHost {
       _rustProgram = null;
     }
     hostOwnsTray = status['trayOwned'] as bool;
+    if (status['autostart'] case {'on': bool on}) _autoStart = on;
     return status;
   }
 
@@ -529,6 +532,7 @@ class LocalComputerController extends ThisComputerController {
     ref.onDispose(() {
       _round++;
       _disconnect();
+      _failPlace(StateError('Host disposed'));
     });
     unawaited(_run(++_round));
     return const ThisComputer();
@@ -554,12 +558,19 @@ class LocalComputerController extends ThisComputerController {
     if (_placed.isCompleted) _placed = Completer<AgentHostPlace>();
   }
 
+  void _failPlace(Object error) {
+    // Failure may precede the first call to place(). Late callers still see it.
+    _placed.future.ignore();
+    _placed.completeError(error);
+  }
+
   /// Stops watching and shuts down this computer's host so quitting leaves no orphan process behind.
   Future<void> stopForQuit() => _stopping ??= _stopForQuit();
 
   Future<void> _stopForQuit() async {
     _round++;
     _disconnect();
+    _failPlace(const LocalHostException(LocalHostFailure.failed, 'Host stopped'));
     if (ref.mounted) {
       await ref.read(localHostProvider).stop();
     }
@@ -590,10 +601,36 @@ class LocalComputerController extends ThisComputerController {
     return null;
   }
 
-  Future<void> _setHostTray(DshConnection? owner) async {
+  Future<bool> _autoStart(DshConnection connection, bool? on) async {
+    const path = '/dsh-go/v1/host';
+    final response = on == null
+        ? await connection.get(path)
+        : await connection.postJson(path, {'action': 'autostart', 'on': on});
+    if (!identical(connection, _connection)) throw StateError('Host connection changed');
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw DshHttpException(response.statusCode, 'autostart failed');
+    }
+    if (jsonDecode(response.text) case {'autostart': {'on': bool enabled}}) return enabled;
+    throw const DshProtocolException('invalid host autostart status');
+  }
+
+  Future<void> _setHostTray(LocalHost host, DshConnection? connection) async {
+    final owner = host.hostOwnsTray ? connection : null;
     await window?.setHostTray(
       owner != null,
+      runnerAutoStart: host._engine == 'node',
+      initialAutoStart: host._autoStart,
+      hostAutoStart: host._engine == 'rust' && connection != null ? (on) => _autoStart(connection, on) : null,
       flushDrafts: () => ref.read(draftStoreProvider.notifier).flush(),
+      uiExiting: owner == null || host._engine != 'rust'
+          ? null
+          : () async {
+              if (owner != _connection) return;
+              await owner.postJson('/dsh-go/v1/host', {
+                'action': 'ui-exiting',
+                'pid': pid,
+              }, timeout: DesktopWindow.uiExitTimeout);
+            },
       updateMenu: owner == null ? null : (menu) => _trayRequest(owner, 'tray-menu', menu),
       takeAction: owner == null ? null : () => _trayRequest(owner, 'take-tray-action'),
     );
@@ -610,7 +647,7 @@ class LocalComputerController extends ThisComputerController {
         final found = await host.ensure(reconnect: announced);
         if (!_current(round)) return;
         final connection = _connection = found.connection(Uri(scheme: 'http', host: '127.0.0.1', port: found.port));
-        await _setHostTray(host.hostOwnsTray ? connection : null);
+        await _setHostTray(host, connection);
         if (!_current(round) || !identical(connection, _connection)) return;
         if (host._pendingTrayAction case final action?) window?.handleHostTrayAction(action);
         _place = found;
@@ -633,6 +670,8 @@ class LocalComputerController extends ThisComputerController {
             }
           },
         );
+        if (!_current(round)) return;
+        if (host._stopped) throw const LocalHostException(LocalHostFailure.failed, 'Host stopped');
         if (!announced) throw const HttpException('watch closed before initial state');
       } on Object catch (error) {
         if (!_current(round)) return;
@@ -641,10 +680,22 @@ class LocalComputerController extends ThisComputerController {
             error is DshHttpException &&
             (error.statusCode >= 400 && error.statusCode < 500 && !const {408, 429}.contains(error.statusCode) ||
                 error.statusCode == 501);
-        if (!announced || rejected || host._stopped) {
+        final stopped = host._stopped;
+        if (!announced || rejected || stopped) {
           _disconnect();
+          _failPlace(error);
+          // explicit_stop publishes stopped.json before SSE closes. Never turn a
+          // hidden UI into a replacement tray or reconnect it after native Quit.
+          final desktop = window;
+          if (stopped && desktop != null && await desktop.hiddenWithHostTray()) {
+            if (!_current(round)) return;
+            _stopping = desktop.exitAfterHostStop();
+            await _stopping;
+            return;
+          }
+          if (!_current(round)) return;
           host.hostOwnsTray = false;
-          await _setHostTray(null);
+          await _setHostTray(host, null);
           if (!_current(round)) return;
           state = ThisComputer(phase: ThisComputerPhase.failed, error: error);
           return;
@@ -734,19 +785,16 @@ class LocalDshPresence extends DshPresenceController {
     if (_host != _computer.hostKey) _looks = 0;
     _host = _computer.hostKey;
     if (connection == null) return null;
-    final found = _presence(await connection.dshOnComputer());
+    final found = DshPresence.fromComputer(await connection.dshOnComputer());
     if (!_current(connection)) return null;
     // The connection to this computer starts DSH by itself, which this does not see happen: look again for a while.
-    if (found.installed && !found.running && _looks++ < 20) {
+    if ((found.installed || found.running) && !found.usable && _looks++ < 20) {
       _poll = Timer(const Duration(seconds: 3), ref.invalidateSelf);
     }
     return found;
   }
 
   bool _current(DshConnection connection) => ref.mounted && identical(connection, _computer.connection);
-
-  static DshPresence _presence(DshOnComputer found) =>
-      DshPresence(installed: found.installed, version: found.version, running: found.running);
 
   @override
   Future<void> start() => _do((connection) => connection.startDshOnComputer());
@@ -761,8 +809,8 @@ class LocalDshPresence extends DshPresenceController {
     try {
       final found = await action(connection);
       if (!_current(connection)) return;
-      if (found.running) _cancelPoll();
-      state = AsyncData(_presence(found));
+      if (found.usable) _cancelPoll();
+      state = AsyncData(DshPresence.fromComputer(found));
     } on Object catch (error, stack) {
       if (_current(connection)) state = AsyncError<DshPresence?>(error, stack);
     }
@@ -775,10 +823,12 @@ List<Override> thisComputerOverrides({DesktopWindow? window}) => [
   defaultHostProvider.overrideWithValue(HostRef.thisComputer),
   thisComputerProvider.overrideWith(() => LocalComputerController(window: window)),
   dshPresenceProvider.overrideWith(LocalDshPresence.new),
-  thisHostPlaceProvider.overrideWith(
-    (ref) =>
-        () => (ref.read(thisComputerProvider.notifier) as LocalComputerController).place(),
-  ),
+  thisHostPlaceProvider.overrideWith((ref) {
+    // Replace the failed link on manual retry, not during transient reconnects.
+    ref.watch(thisComputerProvider.select((s) => s.phase == ThisComputerPhase.failed));
+    final controller = ref.read(thisComputerProvider.notifier) as LocalComputerController;
+    return () => controller.place();
+  }),
   thisHostAgentsConnectionProvider.overrideWith((ref) {
     final (phase, _) = ref.watch(thisComputerProvider.select((c) => (c.phase, c.hostEpoch)));
     final controller = ref.read(thisComputerProvider.notifier) as LocalComputerController;

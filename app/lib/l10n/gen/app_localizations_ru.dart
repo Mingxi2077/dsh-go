@@ -11847,6 +11847,27 @@ class L10nRu extends L10n {
   String get desktopClose => 'Закрыть';
 
   @override
+  String get desktopTrayMemory => 'Память окна';
+
+  @override
+  String get desktopTrayInstant => 'Быстрый возврат';
+
+  @override
+  String get desktopTraySmart => 'Авто · 10 мин';
+
+  @override
+  String get desktopTrayEco => 'Экономия памяти';
+
+  @override
+  String get desktopTrayInstantDescription => 'Окно остаётся в памяти и открывается мгновенно.';
+
+  @override
+  String get desktopTraySmartDescription => 'Память окна освобождается через 10 минут после сворачивания в трей.';
+
+  @override
+  String get desktopTrayEcoDescription => 'Память окна освобождается сразу. Повторное открытие займёт больше времени.';
+
+  @override
   String get desktopRecent => 'Недавние';
 
   @override
@@ -26892,7 +26913,7 @@ class L10nRu extends L10n {
   String get remoteHostedErrDelete => 'Не удалось удалить. Попробуйте позже.';
 
   @override
-  String get remoteDirectoryPickerTitle => 'Выбор папки';
+  String get remoteDirectoryPickerTitle => 'Выбрать в системном файловом менеджере';
 
   @override
   String get remoteDirectoryChoose => 'Выбрать';

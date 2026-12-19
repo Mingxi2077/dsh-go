@@ -766,7 +766,7 @@ class DesktopSetupReadyStep extends ConsumerWidget {
     final hideAcpDsh = dsh != null && dsh.installed;
     final backends = ref.watch(agentBackendsProvider).value?.backends ?? const <AgentBackendInfo>[];
     final readyCount =
-        (dsh != null && dsh.installed ? 1 : 0) +
+        (dsh?.ready == true ? 1 : 0) +
         backends
             .where((b) => (!hideAcpDsh || b.id != acpDshBackendId) && agentBackendStatus(l10n, b).$1 == StatusTone.ok)
             .length;

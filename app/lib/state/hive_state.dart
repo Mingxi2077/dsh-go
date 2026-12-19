@@ -383,6 +383,7 @@ List<HiveSource> _hiveSources(Ref ref, {required bool across}) {
     direct.add(candidate);
   }
 
+  // Paired links are passive until selected; Hive only needs their agent host.
   for (final host in otherComputers) {
     addDirect(host, ref.watch(remoteConnectionProvider(host)).value, requireConnected: false);
   }

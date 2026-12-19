@@ -5,6 +5,7 @@
 //
 // Never invokes real UAC, never mutates host firewall rules, and never emits speaker audio.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -477,6 +478,76 @@ void main() {
       expect(events, ['beforeQuit']);
       expect(wmCalls.where((c) => c.method == 'hide'), hasLength(2));
       expect(wmCalls.map((c) => c.method), contains('destroy'));
+      expect(exitCodes, [0]);
+    });
+
+    for (final scenario in [
+      'instant',
+      'smart',
+      'eco',
+      'quit',
+      'focus',
+      'restore',
+      'show',
+      'bringForward',
+      'visible',
+      'race',
+    ]) {
+      testWidgets('Rust close: $scenario', (tester) async {
+        final window = DesktopWindow.instance;
+        const delay = Duration(seconds: 1);
+        expect(window.debugTrayReleaseDelay, const Duration(minutes: 10));
+        window.debugTrayReleaseDelay = delay;
+        final events = <String>[];
+        await window.setHostTray(true, flushDrafts: () async => events.add('drafts'));
+        window.onBeforeQuit = () async => events.add('stop');
+        if (scenario == 'instant') await window.setTrayCloseMode(TrayCloseMode.instant);
+        if (scenario == 'eco') await window.setTrayCloseMode(TrayCloseMode.eco);
+        if (scenario == 'quit') await window.setCloseToTray(false);
+        messenger.setMockMethodCallHandler(windowManagerChannel, (call) async {
+          wmCalls.add(call);
+          if (call.method == 'isVisible') {
+            if (scenario == 'race') await window.onWindowFocus();
+            return scenario == 'visible';
+          }
+          return false;
+        });
+        window.close();
+        await tester.pump();
+        expect(window.hiddenToTray.value, scenario != 'eco' && scenario != 'quit');
+        final immediate = scenario == 'eco' || scenario == 'quit';
+        expect(exitCodes, immediate ? [0] : isEmpty);
+        expect(wmCalls.first.method, 'hide');
+        expect(events, ['drafts', if (scenario == 'quit') 'stop']);
+        if (scenario == 'focus') await window.onWindowFocus();
+        if (scenario == 'restore') window.onWindowRestore();
+        if (scenario == 'show') window.onWindowEvent('show');
+        if (scenario == 'bringForward') await window.bringForward();
+        await tester.pump(delay);
+        if (['show', 'restore', 'focus', 'bringForward', 'race', 'visible'].contains(scenario)) {
+          expect(window.hiddenToTray.value, isFalse);
+        }
+        expect(exitCodes, immediate || scenario == 'smart' ? [0] : isEmpty);
+        expect(wmCalls.any((c) => c.method == 'isVisible'), ['smart', 'visible', 'race'].contains(scenario));
+        expect(events.contains('stop'), scenario == 'quit');
+      });
+    }
+
+    testWidgets('an unresponsive ui-exiting request cannot block eco exit', (tester) async {
+      final window = DesktopWindow.instance;
+      var notified = 0;
+      await window.setHostTray(
+        true,
+        flushDrafts: () async {},
+        uiExiting: () {
+          notified++;
+          return Completer<void>().future;
+        },
+      );
+      await window.setTrayCloseMode(TrayCloseMode.eco);
+      window.close();
+      expect(notified, 1);
+      await tester.pump(const Duration(milliseconds: 250));
       expect(exitCodes, [0]);
     });
 

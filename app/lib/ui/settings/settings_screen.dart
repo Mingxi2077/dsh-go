@@ -308,6 +308,7 @@ class SettingsScreen extends ConsumerWidget {
                   onChanged: (v) => unawaited(DesktopWindow.instance.setCloseToTray(v)),
                 ),
               ),
+              const _TrayCloseModeTile(),
               SettingsTile(
                 key: const ValueKey('settings-reopen-wizard'),
                 icon: AppIcons.featured,
@@ -470,6 +471,7 @@ class _SettingsOverviewState extends ConsumerState<SettingsOverview> {
   @override
   void initState() {
     super.initState();
+    if (isDesktop) unawaited(DesktopWindow.instance.refreshHostAutoStart());
     // Opening settings counts as "open": refresh the balance (throttled).
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) ref.read(balanceProvider.notifier).refresh();
@@ -570,6 +572,38 @@ class _SettingsOverviewState extends ConsumerState<SettingsOverview> {
               ),
         onFooterTap: isDesktop ? null : () => _push(const EngineScreen()),
       ),
+    );
+  }
+}
+
+class _TrayCloseModeTile extends StatelessWidget {
+  const _TrayCloseModeTile();
+
+  @override
+  Widget build(BuildContext context) {
+    final window = DesktopWindow.instance;
+    final l10n = context.l10n;
+    return ListenableBuilder(
+      listenable: Listenable.merge([window.hostOwnsTray, window.closeToTray, window.trayCloseMode]),
+      builder: (context, _) {
+        if (!window.hostOwnsTray.value || !window.closeToTray.value) return const SizedBox.shrink();
+        return SettingsSegmentTile<TrayCloseMode>(
+          key: const ValueKey('settings-tray-close-mode'),
+          title: l10n.desktopTrayMemory,
+          segments: [
+            PillSegment(TrayCloseMode.instant, l10n.desktopTrayInstant),
+            PillSegment(TrayCloseMode.smart, l10n.desktopTraySmart),
+            PillSegment(TrayCloseMode.eco, l10n.desktopTrayEco),
+          ],
+          selected: window.trayCloseMode.value,
+          subtitle: switch (window.trayCloseMode.value) {
+            TrayCloseMode.instant => l10n.desktopTrayInstantDescription,
+            TrayCloseMode.smart => l10n.desktopTraySmartDescription,
+            TrayCloseMode.eco => l10n.desktopTrayEcoDescription,
+          },
+          onChanged: (mode) => unawaited(window.setTrayCloseMode(mode)),
+        );
+      },
     );
   }
 }

@@ -163,13 +163,13 @@ LaunchResult LaunchInstaller(const std::wstring& installer_path,
 
   std::wstring params;
   if (silent) {
-    // Preserve the live Windows auto-start state instead of letting Setup's
-    // UsePreviousTasks re-enable an entry the user disabled in Settings.
-    std::wstring autostart_task =
-        GetAutoStart() ? L"/MERGETASKS=autostart" : L"/MERGETASKS=!autostart";
-    params = L"/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS " +
-             autostart_task + L" /relaunch=1 /waitpid=" +
-             std::to_wstring(::GetCurrentProcessId());
+    params = L"/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
+    // Rust Setup migrates the live login item itself. Only Node uses Runner tasks.
+    if (!FileExistsRegular(install_dir + L"\\data\\host\\dsh-agent-host.exe")) {
+      params += GetAutoStart() ? L" /MERGETASKS=autostart"
+                               : L" /MERGETASKS=!autostart";
+    }
+    params += L" /relaunch=1 /waitpid=" + std::to_wstring(::GetCurrentProcessId());
   } else {
     params = L"/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS";
   }

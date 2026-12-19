@@ -369,7 +369,7 @@
   "remoteHostedNoLinks": "No shared links yet",
   "remoteHostedErrDeleteNetwork": "Couldn’t delete. Check your connection and try again.",
   "remoteHostedErrDelete": "Couldn’t delete. Try again later.",
-  "remoteDirectoryPickerTitle": "Choose folder",
+  "remoteDirectoryPickerTitle": "Choose in File Manager",
   "remoteDirectoryChoose": "Choose",
   "remoteDirectoryDefault": "Default working directory",
   "remoteDirectoryHome": "Home",

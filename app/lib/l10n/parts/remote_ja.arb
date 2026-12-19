@@ -344,7 +344,7 @@
   "remoteHostedNoLinks": "共有リンクはまだありません",
   "remoteHostedErrDeleteNetwork": "削除できませんでした。ネットワークを確認して再試行してください",
   "remoteHostedErrDelete": "削除できませんでした。しばらくしてからお試しください",
-  "remoteDirectoryPickerTitle": "フォルダを選択",
+  "remoteDirectoryPickerTitle": "システムのファイルマネージャーで選択",
   "remoteDirectoryChoose": "選択",
   "remoteDirectoryDefault": "デフォルト作業ディレクトリ",
   "remoteDirectoryHome": "ホーム",

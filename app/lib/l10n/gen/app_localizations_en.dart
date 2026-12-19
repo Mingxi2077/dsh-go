@@ -11361,6 +11361,27 @@ class L10nEn extends L10n {
   String get desktopClose => 'Close';
 
   @override
+  String get desktopTrayMemory => 'Window memory';
+
+  @override
+  String get desktopTrayInstant => 'Instant resume';
+
+  @override
+  String get desktopTraySmart => 'Smart · 10 min';
+
+  @override
+  String get desktopTrayEco => 'Save memory';
+
+  @override
+  String get desktopTrayInstantDescription => 'Keep the window in memory so it reopens instantly.';
+
+  @override
+  String get desktopTraySmartDescription => 'Release window memory after 10 minutes in the tray.';
+
+  @override
+  String get desktopTrayEcoDescription => 'Release window memory immediately. Reopening takes longer.';
+
+  @override
   String get desktopRecent => 'Recent';
 
   @override
@@ -11661,7 +11682,8 @@ class L10nEn extends L10n {
   String get desktopCloseToTray => 'Minimize to tray on close';
 
   @override
-  String get desktopCloseToTrayHint => 'Keep the host running in the tray; turn off to quit when closing the window';
+  String get desktopCloseToTrayHint =>
+      'The host keeps running in the tray. Turn this off to quit the host when you close the window.';
 
   @override
   String get desktopFeelSoundsHint =>
@@ -11713,7 +11735,8 @@ class L10nEn extends L10n {
   String get desktopAutoStart => 'Start on sign-in';
 
   @override
-  String get desktopAutoStartHint => 'Launch minimized to the system tray at Windows sign-in so this host stays ready';
+  String get desktopAutoStartHint =>
+      'Start the host in the system tray when you sign in to Windows, without opening a window.';
 
   @override
   String get desktopReopenWizard => 'Reopen setup wizard';
@@ -25793,7 +25816,7 @@ class L10nEn extends L10n {
   String get remoteHostedErrDelete => 'Couldn’t delete. Try again later.';
 
   @override
-  String get remoteDirectoryPickerTitle => 'Choose folder';
+  String get remoteDirectoryPickerTitle => 'Choose in File Manager';
 
   @override
   String get remoteDirectoryChoose => 'Choose';

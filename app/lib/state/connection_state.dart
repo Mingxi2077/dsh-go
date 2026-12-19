@@ -3,6 +3,7 @@ import 'dart:collection';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_remote/dsh_remote.dart' show GatewayException;
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../l10n/l10n.dart';
@@ -18,7 +19,6 @@ import '../runtime/container_paths.dart';
 import 'workspaces_state.dart';
 import '../runtime/runtime_state.dart';
 import '../usage/usage_stats.dart';
-import 'agent_backend_state.dart' show agentBackendChoiceProvider;
 import 'agent_host_state.dart';
 import 'computers_state.dart';
 import 'hosts_state.dart';
@@ -268,32 +268,11 @@ final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, h
         road: road,
         name: ref.read(hostNameProvider(host)) ?? '',
         kicks: ref.read(networkKicksProvider),
-        autoStartDsh: !host.isThisComputer || ref.read(agentBackendChoiceProvider) == null,
-        shouldStartDsh: host.isThisComputer ? () => ref.read(agentBackendChoiceProvider) == null : null,
+        autoStartDsh: false,
+        shouldStartDsh: () => !host.isThisComputer && ref.read(activeHostProvider) == host,
       );
-      StreamSubscription<HostLinkStatus>? dshStartSub;
-      if (host.isThisComputer) {
-        void maybeStartDsh({required bool onlyIfSkipped}) {
-          if (ref.read(agentBackendChoiceProvider) == null &&
-              link.status.isConnected &&
-              !link.hasDsh &&
-              (!onlyIfSkipped || link.dshStartSkipped)) {
-            unawaited(link.useDsh().catchError((_) {}));
-          }
-        }
-
-        ref.listen(agentBackendChoiceProvider, (_, next) {
-          if (next == null) maybeStartDsh(onlyIfSkipped: false);
-        });
-        dshStartSub = link.statuses.listen((status) {
-          if (status.isConnected) maybeStartDsh(onlyIfSkipped: true);
-        });
-      }
       _observeRemoteLink(ref, link, host.kind);
-      ref.onDispose(() {
-        unawaited(dshStartSub?.cancel());
-        unawaited(link.close());
-      });
+      ref.onDispose(() => unawaited(link.close()));
       return link;
     case HostKind.relay:
       final backend = ref.watch(relayBackendProvider);
@@ -398,6 +377,14 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     final link = r.watch(hostLinkProvider(host));
     if (link == null) return null;
     var name = r.read(hostNameProvider(host));
+    if (link is ComputerLink && !host.isThisComputer) {
+      // Hive may already hold an agents-only connection when the user switches to it.
+      r.listen(activeHostProvider, (_, next) {
+        if (next == host && link.status.isConnected && link.dshStartSkipped) {
+          unawaited(link.useDsh().catchError((Object error) => debugPrint('DSH: $error')));
+        }
+      });
+    }
 
     HostConnection wrap(DshClient client) => HostConnection(
       client: link is SshHostLink ? (client..agentHost = r.read(agentHostProvider(host).notifier).connect) : client,
@@ -430,8 +417,6 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
         if (current == null || !current.hasDsh) return;
         if (next.isNotEmpty) {
           unawaited(pushKey(current.client, next));
-        } else if (prev != null && prev.isNotEmpty) {
-          unawaited(current.client.clearProviderKey().catchError((_) {}));
         }
       });
     }
@@ -511,6 +496,35 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
 
 final remoteConnectionProvider = AsyncNotifierProvider.autoDispose
     .family<RemoteConnectionController, HostConnection?, HostRef>(RemoteConnectionController.new);
+
+/// Only explicit desktop actions enter here. Merely watching the connection
+/// (tray, pairing, Hive, restoring the previous chat) must stay passive.
+final desktopDshProvider = NotifierProvider<DesktopDsh, bool>(DesktopDsh.new);
+
+class DesktopDsh extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  /// Only an explicit user action clears credentials; an empty settings snapshot is not a command.
+  Future<void> clearApiKey() async {
+    final link = ref.read(hostLinkProvider(HostRef.thisComputer));
+    if (link is ComputerLink) return link.clearRunningProviderKey();
+    final client = link?.currentClient ?? (throw const DshTransportException('not connected'));
+    await client.clearProviderKey();
+  }
+
+  Future<bool> use({bool install = false}) async {
+    final link = ref.read(hostLinkProvider(HostRef.thisComputer));
+    if (link is! ComputerLink) throw StateError('the computer is not connected');
+    state = true;
+    try {
+      await link.useDsh(install: install);
+      return link.hasDsh;
+    } finally {
+      if (ref.mounted) state = false;
+    }
+  }
+}
 
 /// Passive observations of the active connection. Exported values contain
 /// enum names, booleans and numbers, never host identifiers or raw errors.

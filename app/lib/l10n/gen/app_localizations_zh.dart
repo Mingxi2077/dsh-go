@@ -10830,6 +10830,27 @@ class L10nZh extends L10n {
   String get desktopClose => '关闭';
 
   @override
+  String get desktopTrayMemory => '窗口内存';
+
+  @override
+  String get desktopTrayInstant => '极速恢复';
+
+  @override
+  String get desktopTraySmart => '智能释放 · 10 分钟';
+
+  @override
+  String get desktopTrayEco => '极致省内存';
+
+  @override
+  String get desktopTrayInstantDescription => '窗口常驻内存，随时快速恢复。';
+
+  @override
+  String get desktopTraySmartDescription => '收进托盘 10 分钟后释放窗口内存。';
+
+  @override
+  String get desktopTrayEcoDescription => '立即释放窗口内存，再次打开需要稍等。';
+
+  @override
   String get desktopRecent => '最近';
 
   @override
@@ -11115,7 +11136,7 @@ class L10nZh extends L10n {
   String get desktopCloseToTray => '关闭窗口时收进托盘';
 
   @override
-  String get desktopCloseToTrayHint => '主机继续在后台运行，从托盘可随时重新打开；关闭后点窗口关闭键会直接退出';
+  String get desktopCloseToTrayHint => '收进托盘后主机继续运行。关闭此选项，关窗时将一并退出主机。';
 
   @override
   String get desktopFeelSoundsHint => '发送、回复完成或停下、等你确认、提问、出错和切换模式时的提示音';
@@ -11159,7 +11180,7 @@ class L10nZh extends L10n {
   String get desktopAutoStart => '开机自动启动';
 
   @override
-  String get desktopAutoStartHint => '登录 Windows 时自动启动并最小化到系统托盘，保持本机主机随时在线';
+  String get desktopAutoStartHint => '登录 Windows 时在系统托盘启动主机，无需打开窗口。';
 
   @override
   String get desktopReopenWizard => '重新打开安装向导';
@@ -24652,7 +24673,7 @@ class L10nZh extends L10n {
   String get remoteHostedErrDelete => '没能删除，稍后再试';
 
   @override
-  String get remoteDirectoryPickerTitle => '选择文件夹';
+  String get remoteDirectoryPickerTitle => '从系统文件管理器选择';
 
   @override
   String get remoteDirectoryChoose => '选择';

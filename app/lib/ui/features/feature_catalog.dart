@@ -516,7 +516,7 @@ final dshFeaturesAvailableProvider = Provider.autoDispose<bool>((ref) {
   final externalAgent = ref.watch(activeAgentBackendProvider) != null;
   final host = ref.watch(activeHostProvider);
   if (host.isThisComputer && externalAgent && !ref.exists(activeConnectionProvider)) {
-    return ref.watch(dshPresenceProvider).value?.running == true;
+    return ref.watch(dshPresenceProvider).value?.usable == true;
   }
   final hasDsh = ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh));
   return !(hasDsh == false || (externalAgent && hasDsh != true));

@@ -19,6 +19,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/l10n.dart';
+import '../remote/computer/computer_link.dart';
+import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'new_chat_modes.dart' show presetInsteadOfMissing;
 import 'read_list_cache.dart';
@@ -181,6 +183,28 @@ class WorkspacesController extends Notifier<WorkspacesState> {
   /// Registers [path] (an existing absolute folder) or returns the workspace
   /// that already has it.
   Future<Workspace> add(String path) async {
+    final r = ref;
+    if (_client == null) {
+      final container = r.container;
+      final host = r.read(activeHostProvider);
+      final connection = r.read(activeConnectionProvider).value;
+      if (host.kind == HostKind.computer && connection?.hasDsh == false && connection?.hostId == host.id) {
+        final link = r.read(hostLinkProvider(host));
+        if (link is! ComputerLink) throw const DshTransportException('not connected');
+        await link.useDsh();
+        if (container.read(activeHostProvider) != host ||
+            !link.hasDsh ||
+            container.read(activeConnectionProvider).value?.client != link.currentClient) {
+          throw const DshTransportException('workspace host unavailable');
+        }
+        // Promotion replaces this notifier's build and its read-list subscription.
+        return container.read(workspacesProvider.notifier)._add(path);
+      }
+    }
+    return _add(path);
+  }
+
+  Future<Workspace> _add(String path) async {
     final r = ref;
     final result = await _requireClient.createWorkspace(path);
     if (!r.mounted) return result.workspace;

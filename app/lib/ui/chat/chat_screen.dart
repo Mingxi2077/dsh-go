@@ -39,6 +39,7 @@ import '../../state/compose_inbox.dart';
 import '../../state/composer_insert.dart';
 import '../../state/phone_skill_use.dart';
 import '../../state/composer_quote.dart';
+import '../../state/agent_backend_state.dart' show agentBackendChoiceProvider;
 import '../../state/connection_state.dart';
 import '../../state/draft_store.dart';
 import '../../state/drawer_view_state.dart';
@@ -321,6 +322,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// Only this wait may resume a send or clear the composer's busy state.
   Object? _syncWait;
+  bool _wakingForSend = false;
 
   /// How the last turn ended, for the header's live region.
   String? _spoken;
@@ -752,6 +754,29 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final typed = _input.text.trim();
     final drafts = _drafts;
     if ((typed.isEmpty && drafts.isEmpty) || _creating != null || _syncWait != null) return;
+    final connection = ref.read(activeConnectionProvider).value;
+    if (connection != null && !connection.hasDsh) {
+      if (!connection.isThisComputer || _wakingForSend) return;
+      final key = _draftKey;
+      _wakingForSend = true;
+      try {
+        await ref.read(desktopDshProvider.notifier).use();
+      } catch (error) {
+        if (mounted) _toast(appL10n.computerDshFailed('$error'));
+        return;
+      } finally {
+        _wakingForSend = false;
+      }
+      if (!mounted ||
+          _draftKey != key ||
+          _input.text.trim() != typed ||
+          !identical(drafts, _drafts) ||
+          !ref.read(activeHostProvider).isThisComputer ||
+          ref.read(agentBackendChoiceProvider) != null ||
+          ref.read(activeConnectionProvider).value?.hasDsh != true) {
+        return;
+      }
+    }
     // Generation mode: an ordinary message whose first line is the
     // parameter header (media-generation §8, revision of 2026-10-28).
     final generate = ref.read(generateModeProvider).byKey[_draftKey];
@@ -1793,7 +1818,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         onTap: () async {
           final messenger = ScaffoldMessenger.maybeOf(context);
           try {
-            await link.useDsh(install: install);
+            if (host.isThisComputer) {
+              await ref.read(desktopDshProvider.notifier).use(install: install);
+            } else {
+              await link.useDsh(install: install);
+            }
           } catch (e) {
             messenger?.showSnackBar(SnackBar(content: Text(l10n.computerDshFailed('$e'))));
           }
@@ -1816,6 +1845,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final host = ref.watch(activeHostProvider);
     // A computer without DSH is connected for its agents, not for conversations.
     final connected = conn != null && conn.hasDsh;
+    final waking = host.isThisComputer && ref.watch(desktopDshProvider);
+    final lazy =
+        host.isThisComputer &&
+        conn != null &&
+        !connected &&
+        switch (ref.watch(hostLinkProvider(host))) {
+          ComputerLink link => link.dshInstalled,
+          _ => false,
+        };
     final local = host.isLocal;
     final starting = local && ref.watch(localRuntimeProvider.select((s) => s.status.phase == RuntimePhase.starting));
     final tidying = starting && ref.watch(localRuntimeProvider.select((s) => s.status.tidyingFiles));
@@ -1864,7 +1902,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     // start back into the last one, auto start off): the empty page with its
     // one fix rather than a blank list.
     final idleBlank =
-        idle != null && sessionId != null && ref.watch(chatProvider(sessionId).select((s) => s.items.isEmpty));
+        (idle != null || conn?.hasDsh == false) &&
+        sessionId != null &&
+        ref.watch(chatProvider(sessionId).select((s) => s.items.isEmpty));
 
     // 只盯顶栏 / 输入条需要的几个字段:流式增量不重建整页。
     final chat = sessionId == null
@@ -2147,9 +2187,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                       : const [],
                                   tips: defaultTips(hidden: ref.watch(slimModeProvider.select((s) => s.hidden))),
                                   connecting: connAsync.isLoading,
-                                  starting: starting,
+                                  starting: starting || waking,
                                   tidying: tidying,
-                                  idle: idle ?? (conn != null && !conn.hasDsh ? _noDshAction(host) : null),
+                                  idle: idle ?? (!waking && conn != null && !conn.hasDsh ? _noDshAction(host) : null),
                                   onReconnect: connAsync.hasError && !connAsync.isLoading && !failureCard
                                       ? _reconnect
                                       : null,
@@ -2519,11 +2559,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                           // The page's context: Scaffold drops the keyboard inset below.
                           maxLines: Composer.linesFor(context),
                           focusNode: _focus,
-                          connected: connected,
+                          connected: connected || lazy,
                           running: chat?.running ?? false,
                           stopping: chat?.stopping ?? false,
-                          sessionReady: chat?.controlReady ?? true,
-                          busy: _creating != null || _syncWait != null,
+                          sessionReady: lazy || (chat?.controlReady ?? true),
+                          busy: waking || _creating != null || _syncWait != null,
                           // The header, the tool row and the strip
                           // already say an approval waits: the hint
                           // stays the plain one.

@@ -208,6 +208,15 @@ Future<void> _flush() async {
   }
 }
 
+class _DesktopDemand extends DesktopDsh {
+  int calls = 0;
+  @override
+  Future<bool> use({bool install = false}) async {
+    calls++;
+    return true;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -268,6 +277,8 @@ void main() {
           defaultHostProvider.overrideWithValue(HostRef.thisComputer),
           localConnectionProvider.overrideWith(NoConnection.new),
           accountBrowserProvider.overrideWithValue(browser),
+          desktopDshProvider.overrideWith(_DesktopDemand.new),
+          dshPresenceProvider.overrideWith(() => _StaticPresence(const DshPresence(running: true))),
           remoteConnectionProvider(HostRef.thisComputer).overrideWith(() => _FixedRemoteConnection(HostRef.thisComputer, conn)),
         ],
       );
@@ -278,7 +289,9 @@ void main() {
       expect(container.read(accountProvider).phase, AccountPhase.signedOut);
       expect(container.read(accountProvider).connected, isTrue);
 
+      await container.read(dshPresenceProvider.future);
       final signInFuture = container.read(accountProvider.notifier).signIn(brightness: Brightness.light);
+      expect((container.read(desktopDshProvider.notifier) as _DesktopDemand).calls, 1);
       await _flush();
 
       final startCall = carrier.rpcCalls.firstWhere((c) => c.$1 == 'account/startSignIn');
@@ -420,6 +433,7 @@ void main() {
       expect(localCarrier.rpcCalls.last.$2, {'ref': 'DEEPSEEK_API_KEY', 'value': 'sk-desktop-sync-key-1234567890'});
       expect(remoteCarrier.rpcCalls, isEmpty);
 
+      await container.read(desktopDshProvider.notifier).clearApiKey();
       await container.read(settingsProvider.notifier).setApiKey('');
       await _flush();
       expect(localCarrier.rpcCalls, hasLength(2));

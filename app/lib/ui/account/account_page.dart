@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/account_state.dart';
+import '../../state/connection_state.dart';
+import '../../state/hosts_state.dart';
 import '../../state/settings_state.dart';
 import '../chat/balance_widgets.dart' show BalanceSettingsLine;
 import '../common/app_dialog.dart';
@@ -514,10 +516,21 @@ Future<void> manageApiKey(BuildContext context, WidgetRef ref) async {
           ],
         ),
       );
-      if (ok != true) return;
+      if (ok != true || !context.mounted) return;
       Feel.thud();
+      final settings = ref.read(settingsProvider.notifier);
+      if (ref.read(defaultHostProvider).isThisComputer) {
+        try {
+          await ref.read(desktopDshProvider.notifier).clearApiKey();
+        } catch (error) {
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.computerDshFailed('$error'))));
+          }
+          return;
+        }
+      }
       try {
-        await ref.read(settingsProvider.notifier).setApiKey('');
+        await settings.setApiKey('');
       } catch (e) {
         if (!context.mounted || !await offerCredentialRecovery(context, ref, e)) rethrow;
       }

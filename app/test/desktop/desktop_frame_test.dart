@@ -2,6 +2,18 @@
 // sidebar folding and resizing, a right click standing in for a long press, and a phone
 // taking the pairing code.
 
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dsh_app/desktop/window.dart';
+import 'package:dsh_app/remote/computer/computer_link.dart';
+import 'package:dsh_app/remote/computer/computer_road.dart';
+import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
+import 'package:dsh_app/state/settings_state.dart';
+import 'package:dsh_app/ui/account/account_page.dart';
+import 'package:dsh_app/ui/chat/composer.dart';
+import 'package:dsh_app/ui/shell/session_search_page.dart';
 import 'package:dsh_app/desktop/this_computer.dart';
 import 'package:dsh_app/desktop/ui/desktop_layout_state.dart';
 import 'package:dsh_app/desktop/ui/desktop_sidebar.dart';
@@ -21,6 +33,7 @@ import 'package:dsh_app/ui/theme/theme.dart';
 import 'package:dsh_app/usage/usage_net.dart';
 import 'package:dsh_app/usage/usage_stats.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'package:dsh_remote/dsh_remote.dart' show GatewayException;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RendererBinding, SemanticsAction;
@@ -30,7 +43,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../chat/support/composer_fakes.dart' show FakeRpcCarrier;
 import '../chat/support/harness.dart';
+import '../shell/golden_harness.dart' show FakeSettings, goldenApp;
 import '../shell/adaptive/support.dart';
 import '../usage/support.dart';
 import 'support.dart';
@@ -64,6 +79,115 @@ double _sidebarWidth(WidgetTester tester) => tester.getSize(find.byType(DesktopS
 
 bool _onScreen(WidgetTester tester, Finder finder) => finder.hitTestable().evaluate().isNotEmpty;
 
+class _ThisComputer extends ActiveHostController {
+  @override
+  HostRef build() => HostRef.thisComputer;
+}
+
+class _FrameLink extends ComputerLink {
+  _FrameLink() : super(road: LoopbackRoad(() async => throw StateError('unused')));
+
+  int releases = 0;
+  int wakes = 0;
+  Completer<void>? gate;
+
+  @override
+  Future<void> releaseDsh({bool Function()? canRelease}) async {
+    if (canRelease?.call() != false) releases++;
+  }
+
+  @override
+  Future<void> useDsh({bool install = false}) async {
+    wakes++;
+    await gate?.future;
+  }
+
+  @override
+  bool get hasDsh => true;
+}
+
+class _TrayRoad extends LoopbackRoad {
+  _TrayRoad() : super(() async => throw StateError('unused'));
+
+  @override
+  void Function(GatewayException)? onBroken;
+
+  final host = _TrayHost();
+
+  @override
+  Future<AgentsAddress> connectAgents() async => host;
+}
+
+class _TrayHost extends AgentsAddress {
+  _TrayHost() : super(uri: Uri.parse('http://127.0.0.1:9000'), token: 'test');
+
+  int starts = 0;
+  bool running = false;
+  bool probeFailed = false;
+
+  @override
+  DshConnection connect() => _TrayConnection(this);
+}
+
+class _TrayConnection extends DshConnection {
+  _TrayConnection(this.host) : super(host.uri);
+
+  final _TrayHost host;
+
+  DshHttpResponse _reply(Map<String, Object?> data) =>
+      DshHttpResponse(200, 'application/json', utf8.encode(jsonEncode(data)));
+
+  @override
+  Future<DshHttpResponse> get(
+    String path, {
+    Map<String, String>? query,
+    Map<String, String>? headers,
+    Duration? timeout,
+    bool followRedirects = true,
+    int? maxResponseBytes,
+  }) async {
+    if (path == '/dsh-go/v1/agent-host') return _reply({'v': 1, 'version': 'test'});
+    expectSync(path, '/dsh-go/v1/dsh');
+    return _reply({
+      'installed': true,
+      'running': host.running,
+      'probeFailed': host.probeFailed,
+      if (host.running && !host.probeFailed) ...{'port': 4000, 'token': 'test'},
+    });
+  }
+
+  @override
+  Future<DshHttpResponse> postJson(String path, Object? body, {Duration? timeout}) async {
+    expectSync(path, '/dsh-go/v1/dsh');
+    expectSync(body, {'action': 'start'});
+    host.starts++;
+    host.running = true;
+    return get(path);
+  }
+}
+
+Future<_FrameLink> _demandFrame(WidgetTester tester) async {
+  final link = _FrameLink();
+  await _pumpLink(tester, link);
+  return link;
+}
+
+Future<void> _pumpLink(WidgetTester tester, ComputerLink link) async {
+  useDesktop(tester, const Size(1280, 800));
+  mockClipboard(tester);
+  addTearDown(link.close);
+  await tester.pumpWidget(
+    desktopApp(
+      overrides: [
+        ...desktopOverrides(session: null),
+        activeHostProvider.overrideWith(_ThisComputer.new),
+        hostLinkProvider(HostRef.thisComputer).overrideWithValue(link),
+      ],
+    ),
+  );
+  await _settle(tester);
+}
+
 void main() {
   setUpAll(loadDesktopFonts);
   setUp(() {
@@ -71,6 +195,125 @@ void main() {
     freezeClocks();
   });
   tearDown(thawClocks);
+
+  testWidgets('archived list wakes DSH through the same search gate after a failed shortcut', (tester) async {
+    final link = await _demandFrame(tester);
+    final gate = link.gate = Completer<void>();
+    await _command(tester, LogicalKeyboardKey.keyK);
+    expect(link.wakes, 1);
+    expect(tester.widget<Composer>(find.byType(Composer)).busy, isTrue);
+    gate.completeError(StateError('host failed'));
+    await _settle(tester);
+    expect(find.byType(SessionSearchPage), findsNothing);
+    expect(tester.widget<Composer>(find.byType(Composer)).busy, isFalse);
+    link.gate = null;
+    await tester.tap(find.byTooltip(appL10n.shellChatList));
+    await _settle(tester);
+    await tester.tap(find.text(appL10n.shellArchived));
+    await _settle(tester);
+    expect(link.wakes, 2);
+    expect(tester.widget<SessionSearchPage>(find.byType(SessionSearchPage)).archivedOnly, isTrue);
+  });
+
+  for (final mode in [TrayCloseMode.smart, TrayCloseMode.instant]) {
+    testWidgets('$mode tray restore is passive until explicit DSH demand', (tester) async {
+      final window = DesktopWindow.instance;
+      addTearDown(window.debugReset);
+      const channel = MethodChannel('window_manager');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async => false);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await window.setHostTray(true, flushDrafts: () async {}, takeAction: () async => null);
+      await window.setTrayCloseMode(mode);
+      final road = _TrayRoad();
+      final started = mode == TrayCloseMode.instant;
+      road.host.running = started;
+      var logins = 0;
+      final link = ComputerLink(
+        road: road,
+        connectClient: ({required baseUri, required token, required hostHeader}) async {
+          logins++;
+          return DshClient.withCarrier(
+            FakeRpcCarrier({
+              'session/list': (_) => {'items': []},
+            }),
+          );
+        },
+      );
+      await link.open();
+      await _pumpLink(tester, link);
+      await tester.pump(const Duration(seconds: 60));
+      expect(link.hasDsh, started);
+      expect(road.host.starts, 0);
+      window.close();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(const Duration(seconds: 3));
+      expect(window.hiddenToTray.value, isTrue);
+      expect(link.hasDsh, isFalse);
+      expect(road.host.starts, 0);
+      if (started) {
+        road.onBroken!(const GatewayException('closed'));
+        link.kick();
+        await tester.pump();
+        expect(link.status.isConnected, isTrue, reason: '${link.status.phase} ${link.status.error?.detail}');
+        expect(link.hasDsh, isFalse);
+      }
+      window.onWindowEvent('show');
+      window.onWindowRestore();
+      await window.onWindowFocus();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 2500));
+      expect(window.hiddenToTray.value, isFalse);
+      expect(road.host.starts, 0);
+      expect(logins, started ? 1 : 0);
+      expect(link.hasDsh, isFalse);
+      await _command(tester, LogicalKeyboardKey.digit1);
+      expect(link.hasDsh, isTrue);
+      expect(road.host.starts, started ? 0 : 1);
+      expect(logins, started ? 2 : 1);
+      await tester.runAsync(link.close);
+    });
+  }
+
+  testWidgets('clearing a key on live Web with failed probe keeps the saved key', (tester) async {
+    final road = _TrayRoad();
+    road.host
+      ..running = true
+      ..probeFailed = true;
+    final link = ComputerLink(road: road);
+    addTearDown(link.close);
+    await tester.pumpWidget(
+      goldenApp(
+        brightness: Brightness.light,
+        home: const Scaffold(body: ApiKeyTile()),
+        overrides: [
+          defaultHostProvider.overrideWithValue(HostRef.thisComputer),
+          hostLinkProvider(HostRef.thisComputer).overrideWithValue(link),
+          settingsProvider.overrideWith(() => FakeSettings(const AppSettings(loaded: true, apiKey: 'test-key'))),
+        ],
+      ),
+    );
+    final tile = find.byType(ApiKeyTile);
+    final container = ProviderScope.containerOf(tester.element(tile));
+    await tester.tap(tile);
+    await _settle(tester);
+    await tester.tap(find.text(appL10n.commonClear));
+    await _settle(tester);
+    await tester.tap(find.text(appL10n.commonClear));
+    await _settle(tester);
+    expect(find.byType(SnackBar), findsOneWidget);
+    expect(container.read(settingsProvider).apiKey, 'test-key');
+    expect(road.host.starts, 0);
+  });
+
+  testWidgets('leaving DSH for Hive releases the local mux', (tester) async {
+    final link = await _demandFrame(tester);
+    await _command(tester, LogicalKeyboardKey.digit2);
+    expect(link.releases, 1);
+    expect(link.wakes, 0);
+  });
 
   testWidgets('Ctrl+1…4 change the part in front and keep the one left', (tester) async {
     final container = await _pump(tester);

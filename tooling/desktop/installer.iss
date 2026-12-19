@@ -8,6 +8,9 @@
 #ifndef StageDir
   #error "StageDir must be defined"
 #endif
+#if FileExists(StageDir + "\data\host\dsh-agent-host.exe")
+  #define RustHost
+#endif
 #ifndef ArtDir
   #error "ArtDir must be defined"
 #endif
@@ -85,7 +88,11 @@ es.LaunchApp=Iniciar DSH Go ahora
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+#ifdef RustHost
+Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked checkedonce
+#else
 Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+#endif
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -94,8 +101,10 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Name: "{autoprograms}\DSH Go"; Filename: "{app}\dsh_go.exe"
 Name: "{autodesktop}\DSH Go"; Filename: "{app}\dsh_go.exe"; Tasks: desktopicon
 
+#ifndef RustHost
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DSHGo"; ValueData: """{app}\dsh_go.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DSHGo"; ValueData: """{app}\dsh_go.exe"" --minimized"; Tasks: autostart
+#endif
 
 [Run]
 Filename: "{app}\dsh_go.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
@@ -104,6 +113,13 @@ Filename: "{app}\dsh_go.exe"; Flags: nowait skipifnotsilent; Check: WantsSilentR
 [Code]
 const
   SYNCHRONIZE = $00100000;
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunnerName = 'DSHGo';
+  HostName = 'dsh-go-agents';
+
+var
+  SavedRunner: String;
+  RestoreRunner: Boolean;
 
 function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
   external 'OpenProcess@kernel32.dll stdcall';
@@ -244,6 +260,56 @@ begin
   Result := '';
 end;
 
+function OwnRunner(Value: String): Boolean;
+var
+  AppExe: String;
+begin
+  AppExe := ExpandConstant('{app}\dsh_go.exe');
+  Value := Trim(Value);
+  Result := (CompareText(Value, '"' + AppExe + '" --minimized') = 0) or
+            (CompareText(Value, '"' + AppExe + '"') = 0) or
+            ((Pos(' ', AppExe) = 0) and ((CompareText(Value, AppExe) = 0) or
+              (CompareText(Value, AppExe + ' --minimized') = 0)));
+end;
+
+#ifdef RustHost
+function HasOwnRunner: Boolean;
+var
+  Value: String;
+begin
+  Result := RegQueryStringValue(HKCU, RunKey, RunnerName, Value) and OwnRunner(Value);
+end;
+
+function HostCommand: String;
+begin
+  Result := ExpandConstant('"{app}\data\host\dsh-agent-host.exe" daemon --tray --data "{%USERPROFILE}\.dsh-go\agents" --launch-ui "{app}\dsh_go.exe"');
+end;
+
+procedure InstallHostAutoStart;
+var
+  Value: String;
+  Selected: Boolean;
+begin
+  // Ignore /MERGETASKS from older silent updaters: they used a global Runner value.
+  Selected := WizardIsTaskSelected('autostart') and not (WizardSilent and WantsSilentRelaunch);
+  if not (Selected or HasOwnRunner) then Exit;
+  if RegValueExists(HKCU, RunKey, HostName) then
+  begin
+    if not RegQueryStringValue(HKCU, RunKey, HostName, Value) then
+      RaiseException('Cannot read ' + HostName);
+    if (Value <> '') and (CompareText(Value, HostCommand) <> 0) then
+    begin
+      if Selected then RaiseException('Another installation owns ' + HostName);
+      Exit;
+    end;
+  end;
+  if (Value = '') and not RegWriteStringValue(HKCU, RunKey, HostName, HostCommand) then
+    RaiseException('Cannot set ' + HostName);
+  if HasOwnRunner and not RegDeleteValue(HKCU, RunKey, RunnerName) then
+    RaiseException('Cannot remove ' + RunnerName);
+end;
+#endif
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   MarkerPath: String;
@@ -251,15 +317,16 @@ begin
   if CurStep = ssPostInstall then
   begin
     MarkerPath := ExpandConstant('{app}\.installed');
+#ifdef RustHost
+    InstallHostAutoStart;
+#endif
     SaveStringToFile(MarkerPath, '{#AppVersion}', False);
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  MarkerPath: String;
-  RunValue: String;
-  AppExe: String;
+  MarkerPath, RunValue: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -269,13 +336,27 @@ begin
     if FileExists(MarkerPath) then
       DeleteFile(MarkerPath);
 
-    // Clean up HKCU Run entry even if auto-start was enabled inside the app
-    // rather than via Setup's task, only when it points at this install.
-    AppExe := Lowercase(ExpandConstant('{app}\dsh_go.exe'));
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DSHGo', RunValue) then
+    // An upgrade appends to older logs that still contain uninsdeletevalue.
+    if RegQueryStringValue(HKCU, RunKey, RunnerName, RunValue) then
     begin
-      if (Pos('"' + AppExe + '"', Lowercase(RunValue)) = 1) or (Lowercase(RunValue) = AppExe) then
-        RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DSHGo');
+      if OwnRunner(RunValue) then
+        RegDeleteValue(HKCU, RunKey, RunnerName)
+      else
+      begin
+        SavedRunner := RunValue;
+        RestoreRunner := True;
+      end;
     end;
+#ifdef RustHost
+    if RegQueryStringValue(HKCU, RunKey, HostName, RunValue) and
+       (CompareText(RunValue, HostCommand) = 0) then
+      RegDeleteValue(HKCU, RunKey, HostName);
+#endif
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    if RestoreRunner and not RegValueExists(HKCU, RunKey, RunnerName) then
+      if not RegWriteStringValue(HKCU, RunKey, RunnerName, SavedRunner) then
+        RaiseException('Cannot restore ' + RunnerName);
   end;
 end;

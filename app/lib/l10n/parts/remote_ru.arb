@@ -344,7 +344,7 @@
   "remoteHostedNoLinks": "Ссылок пока нет",
   "remoteHostedErrDeleteNetwork": "Не удалось удалить. Проверьте сеть и попробуйте снова.",
   "remoteHostedErrDelete": "Не удалось удалить. Попробуйте позже.",
-  "remoteDirectoryPickerTitle": "Выбор папки",
+  "remoteDirectoryPickerTitle": "Выбрать в системном файловом менеджере",
   "remoteDirectoryChoose": "Выбрать",
   "remoteDirectoryDefault": "Рабочая папка по умолчанию",
   "remoteDirectoryHome": "Домашняя папка",

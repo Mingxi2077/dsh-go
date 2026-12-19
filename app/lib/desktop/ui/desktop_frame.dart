@@ -22,8 +22,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../remote/computer/computer_link.dart';
+import '../../state/account_state.dart' show accountProvider;
 import '../../state/adaptive_layout_state.dart';
 import '../../state/agent_backend_state.dart';
+import '../../state/connection_state.dart';
+import '../../state/hosts_state.dart' show HostKind, HostRef, activeHostProvider;
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../ui/chat/chat_chrome.dart' show ChatViewport;
 import '../../ui/features/all_features_page.dart';
@@ -80,16 +84,40 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   @override
   void initState() {
     super.initState();
+    // An explicit selection can come from outside the sidebar (e.g. a deep
+    // link). The cold restore never advances selectionRevision.
+    ref.listenManual(currentSessionProvider, (_, id) {
+      if (id != null &&
+          ref.read(currentSessionProvider.notifier).selectionRevision > 0 &&
+          ref.read(activeHostProvider).isThisComputer &&
+          ref.read(activeConnectionProvider).value?.hasDsh != true) {
+        unawaited(_enterChat(requireDsh: true));
+      }
+    });
     _lifecycle = AppLifecycleListener(
       onResume: () {
         if (mounted) unawaited(ref.read(agentBackendsScanProvider.notifier).maybeRefresh());
       },
     );
     if (isDesktop) {
+      DesktopWindow.instance.hiddenToTray.addListener(_trayChanged);
+      ref.listenManual(desktopSectionProvider, (previous, next) {
+        if (previous == DesktopSection.chat && next != DesktopSection.chat) _releaseLocal();
+      });
+      ref.listenManual(agentBackendChoiceProvider, (_, next) {
+        if (next != null) _releaseLocal();
+      });
+      ref.listenManual(activeHostProvider, (previous, next) {
+        if (previous?.isThisComputer == true && !next.isThisComputer) _releaseLocal();
+      });
+      ref.listenManual(accountProvider.select((a) => a.signingIn), (previous, next) {
+        if (previous == true && !next && _awayFromDsh) _releaseLocal();
+      });
       void runCheck() {
         if (!mounted) return;
         unawaited(checkForUpdates(context, ref));
       }
+
       _updateCheckRequests = DesktopWindow.instance.onUpdateCheckRequested.listen((_) => runCheck());
       if (DesktopWindow.instance.consumeUpdateCheckRequest()) {
         WidgetsBinding.instance.addPostFrameCallback((_) => runCheck());
@@ -117,6 +145,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
 
   @override
   void dispose() {
+    DesktopWindow.instance.hiddenToTray.removeListener(_trayChanged);
     unawaited(_updateCheckRequests?.cancel());
     _lifecycle.dispose();
     _fold.dispose();
@@ -125,7 +154,52 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
 
   NavigatorState? get _front => _navigators[ref.read(desktopSectionProvider)]!.currentState;
 
+  bool get _awayFromDsh =>
+      DesktopWindow.instance.hiddenToTray.value ||
+      ref.read(desktopSectionProvider) != DesktopSection.chat ||
+      !ref.read(activeHostProvider).isThisComputer ||
+      ref.read(agentBackendChoiceProvider) != null;
+
+  void _trayChanged() {
+    // Restoring the default chat tab is not a request to start Web.
+    if (DesktopWindow.instance.hiddenToTray.value) _releaseLocal();
+  }
+
+  void _releaseLocal() {
+    final provider = hostLinkProvider(HostRef.thisComputer);
+    if (!ref.exists(provider)) return;
+    final link = ref.read(provider);
+    if (link is! ComputerLink) return;
+    unawaited(
+      link
+          .releaseDsh(canRelease: () => mounted && !ref.read(accountProvider).signingIn)
+          .catchError((Object error) => debugPrint('Release DSH: $error')),
+    );
+  }
+
+  Future<bool> _enterChat({bool requireDsh = false}) async {
+    final host = ref.read(activeHostProvider);
+    if (host.kind != HostKind.computer) return true;
+    try {
+      if (!requireDsh && ref.read(agentBackendChoiceProvider) != null) return true;
+      if (host.isThisComputer) {
+        if (!await ref.read(desktopDshProvider.notifier).use()) return false;
+      } else if (ref.read(hostLinkProvider(host)) case final ComputerLink link) {
+        await link.useDsh();
+        if (!link.hasDsh) return false;
+      }
+      return mounted && host == ref.read(activeHostProvider);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(context.l10n.computerDshFailed('$error'))));
+      }
+      return false;
+    }
+  }
+
   void show(DesktopSection section) {
+    if (section == DesktopSection.chat) unawaited(_enterChat());
     if (section == DesktopSection.agents) {
       unawaited(ref.read(agentBackendsScanProvider.notifier).maybeRefresh());
     }
@@ -138,13 +212,14 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
   }
 
   /// The conversation in front, without the pages over it.
-  void _showChat() {
+  void _showChat({bool signInAgent = false}) {
+    if (!signInAgent) unawaited(_enterChat());
     ref.read(desktopSectionProvider.notifier).show(DesktopSection.chat);
     _navigators[DesktopSection.chat]!.currentState?.popUntil((route) => route.isFirst);
   }
 
   void _signInAgent(String backendId) {
-    _showChat();
+    _showChat(signInAgent: true);
     unawaited(_navigators[DesktopSection.chat]!.currentState?.push(AgentSignInPage.route(backendId, choose: true)));
   }
 
@@ -157,14 +232,15 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
     _showChat();
   }
 
-  Future<void> _search() async {
+  Future<void> _search({bool archivedOnly = false}) async {
     ref.read(desktopSectionProvider.notifier).show(DesktopSection.chat);
     if (_searching) return;
     final navigator = _navigators[DesktopSection.chat]!.currentState;
     if (navigator == null) return;
     _searching = true;
     try {
-      final id = await showSessionSearch(navigator.context);
+      if (!await _enterChat(requireDsh: true) || !navigator.mounted) return;
+      final id = await showSessionSearch(navigator.context, archivedOnly: archivedOnly);
       if (id == null || !mounted) return;
       if (ref.read(agentBackendChoiceProvider) != null) {
         await ref.read(agentBackendChoiceProvider.notifier).select(null);
@@ -174,6 +250,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
       _showChat();
     } finally {
       _searching = false;
+      if (mounted && _awayFromDsh) _releaseLocal();
     }
   }
 
@@ -329,6 +406,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
           onFeatures: _openFeatures,
           onSettings: _openSettings,
           onManageWorkspaces: () => push(const WorkspacesPage()),
+          onArchived: () => unawaited(_search(archivedOnly: true)),
           onAgentSignIn: _signInAgent,
           onUpdate: () => unawaited(showUpdateSheet(context)),
         ),

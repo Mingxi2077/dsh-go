@@ -11,6 +11,7 @@ import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/connection_state.dart';
 import '../../state/drawer_view_state.dart';
+import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/workspaces_state.dart';
 import '../common/app_sheet.dart';
@@ -23,6 +24,12 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'workspace_actions.dart';
 import 'workspace_format.dart';
+
+final canAddLocalWorkspaceProvider = Provider.autoDispose<bool>((ref) {
+  if (!ref.watch(activeHostProvider).isThisComputer) return false;
+  final connection = ref.watch(activeConnectionProvider).value;
+  return connection != null && connection.isThisComputer && !connection.hasDsh;
+});
 
 /// The row in the drawer. Hidden until the host's workspace list arrives
 /// (and on hosts without one).
@@ -39,7 +46,7 @@ class WorkspaceSwitcher extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
-    final ready = ref.watch(workspacesProvider.select((s) => s.ready));
+    final ready = ref.watch(workspacesProvider.select((s) => s.ready)) || ref.watch(canAddLocalWorkspaceProvider);
     final scope = !ready ? ref.watch(drawerScopeProvider) : null;
     final retained = scope?.readOnly == true ? scope : null;
     if (!ready && retained == null) return const SizedBox(width: double.infinity);

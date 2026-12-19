@@ -21,7 +21,6 @@ import 'package:url_launcher/url_launcher.dart';
 import '../desktop/dsh_presence.dart';
 import '../desktop/platform.dart';
 import '../l10n/l10n.dart';
-import '../remote/computer/computer_link.dart';
 import '../runtime/local_footprint.dart';
 import '../runtime/runtime_bridge.dart';
 import '../runtime/runtime_state.dart';
@@ -100,19 +99,8 @@ final accountBrowserProvider = Provider<AccountBrowser>((ref) => const SystemAcc
 final accountEngineStarterProvider = Provider<Future<void> Function()>((ref) {
   if (ref.watch(defaultHostProvider).isThisComputer) {
     return () async {
-      final link = ref.read(hostLinkProvider(HostRef.thisComputer));
-      if (link is ComputerLink && link.status.isConnected && !link.hasDsh) {
-        await link.useDsh();
-        return;
-      }
-      final conn = ref.read(remoteConnectionProvider(HostRef.thisComputer));
-      if (conn.hasError || link?.status.phase == HostLinkPhase.failed) {
-        ref.read(remoteConnectionProvider(HostRef.thisComputer).notifier).retry();
-        return;
-      }
-      final presence = ref.read(dshPresenceProvider).value;
-      if (presence != null && presence.installed && !presence.running) {
-        await ref.read(dshPresenceProvider.notifier).start();
+      if (!await ref.read(desktopDshProvider.notifier).use()) {
+        throw const SignInFailure(SignInFailureKind.noRuntime);
       }
     };
   }
@@ -524,14 +512,12 @@ class AccountController extends Notifier<AccountState> {
     _api = api;
     _apiGeneration++;
     _profileGeneration++;
+    final run = _run;
+    if (previous != null && run != null) {
+      _fail(run, const SignInFailure(SignInFailureKind.interrupted));
+    }
     if (api == null) {
       if (!_built) return;
-      final run = _run;
-      if (run != null && !run.preparing) {
-        // The attempt lived in the engine that just went away.
-        _fail(run, const SignInFailure(SignInFailureKind.interrupted));
-        return;
-      }
       // Keep the last known login (the grant outlives the process); an attempt
       // someone else was running died with the engine.
       _set(state.copyWith(connected: false, phase: state.signingIn ? AccountPhase.unknown : null));
@@ -580,7 +566,10 @@ class AccountController extends Notifier<AccountState> {
     _sub?.cancel();
     _sub = null;
     _retry?.cancel();
+    final run = _run;
+    final interrupted = _muxGeneration != null && run != null && run.preparing;
     _muxGeneration = current;
+    if (interrupted) _fail(run, const SignInFailure(SignInFailureKind.interrupted));
     _apiGeneration++;
     _profileGeneration++;
     if (current != null || lostReady) {
@@ -655,7 +644,8 @@ class AccountController extends Notifier<AccountState> {
     // Nothing to wait 90 s for: say so at once. (The runtime's state lives
     // as long as the app; without it there is no report to go by.)
     if (ref.read(defaultHostProvider).isThisComputer) {
-      if (ref.exists(dshPresenceProvider) && ref.read(dshPresenceProvider).value?.installed == false) {
+      final presence = ref.exists(dshPresenceProvider) ? ref.read(dshPresenceProvider).value : null;
+      if (_api == null && presence != null && !presence.running && !presence.installed) {
         _fail(run, const SignInFailure(SignInFailureKind.noRuntime));
         return;
       }
@@ -665,9 +655,15 @@ class AccountController extends Notifier<AccountState> {
     }
     try {
       await ref.read(accountEngineStarterProvider)();
-    } catch (_) {
+    } catch (error) {
+      if (!ref.mounted) return;
+      if (ref.read(defaultHostProvider).isThisComputer) {
+        _fail(run, error is SignInFailure ? error : _classify(error));
+        return;
+      }
       // The wait below reports an engine that never comes up.
     }
+    if (!ref.mounted || !identical(_run, run)) return;
     final AccountApi api;
     try {
       api = await _waitForApi();
@@ -689,20 +685,30 @@ class AccountController extends Notifier<AccountState> {
       _observeMux(api);
     }
     final generation = _apiGeneration;
-    if (!_scopeCurrent(api, generation)) return;
+    if (!_scopeCurrent(api, generation)) {
+      _fail(run, const SignInFailure(SignInFailureKind.interrupted));
+      return;
+    }
     final AccountView view;
     try {
       view = await api.startSignIn();
     } catch (error) {
-      if (_scopeCurrent(api, generation)) _fail(run, _classify(error));
+      _fail(
+        run,
+        _scopeCurrent(api, generation) ? _classify(error) : const SignInFailure(SignInFailureKind.interrupted),
+      );
       return;
     }
     run.preparing = false;
     final attempt = view.attempt;
-    if (!_scopeCurrent(api, generation) || !identical(_run, run)) {
+    if (!_scopeCurrent(api, generation)) {
+      _fail(run, const SignInFailure(SignInFailureKind.interrupted));
+      return;
+    }
+    if (!identical(_run, run)) {
       // A locally cancelled attempt may be cleaned up only in the generation
       // that created it; a late reply cannot issue writes on a new transport.
-      if (_scopeCurrent(api, generation) && attempt != null && attempt.phase.isActive && !view.signedIn) {
+      if (attempt != null && attempt.phase.isActive && !view.signedIn) {
         unawaited(api.cancelSignIn(attempt.id).then<void>((_) {}, onError: (_) {}));
       }
       return;

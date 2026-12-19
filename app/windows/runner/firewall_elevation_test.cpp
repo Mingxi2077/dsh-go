@@ -45,32 +45,25 @@ std::vector<std::wstring> ParseCommandLine(const std::wstring& cmdline) {
 }
 
 void TestValidateNodeProgramPath() {
-  // Valid paths: standard, forward slashes, spaces, parens, quotes-free punctuation, Unicode.
-  {
-    auto r = firewall::ValidateNodeProgramPath(
-        L"C:\\Program Files\\DSH Go\\data\\node\\node.exe");
-    CHECK(r.ok);
-    CHECK(r.normalized == L"C:\\Program Files\\DSH Go\\data\\node\\node.exe");
-  }
-  {
-    auto r = firewall::ValidateNodeProgramPath(
-        L"D:/Apps/DSH Go/data/node/NODE.EXE");
-    CHECK(r.ok);
-    CHECK(r.normalized == L"D:\\Apps\\DSH Go\\data\\node\\NODE.EXE");
-  }
-  {
-    const std::wstring tricky =
-        L"C:\\Users\\\u5F20\u4E09\\My & (App) '1' [2026]\\data\\node\\node.exe";
-    auto r = firewall::ValidateNodeProgramPath(tricky);
-    CHECK(r.ok);
-    CHECK(r.normalized == tricky);
-  }
-  {
-    auto r = firewall::ValidateNodeProgramPath(
-        L"C:\\a\\b\\..\\node\\node.exe");
-    CHECK(r.ok);
-    CHECK(r.normalized == L"C:\\a\\node\\node.exe");
-  }
+  wchar_t temp[MAX_PATH]{};
+  GetTempPathW(MAX_PATH, temp);
+  const auto dir = std::wstring(temp) + L"DSH Go 测试 " + std::to_wstring(GetCurrentProcessId());
+  const auto exe = dir + L"\\dsh_go.exe";
+  const auto node = dir + L"\\data\\node\\node.exe";
+  CHECK(CreateDirectoryW(dir.c_str(), nullptr));
+  CHECK(CreateDirectoryW((dir + L"\\data").c_str(), nullptr));
+  CHECK(CreateDirectoryW((dir + L"\\data\\node").c_str(), nullptr));
+  CHECK(firewall::ValidateNodeProgramPath(node, exe).error_code == "not_found");
+  std::ofstream(node).put('x');
+  CHECK(firewall::ValidateNodeProgramPath(node, exe).ok);
+  CHECK(firewall::ValidateNodeProgramPath(dir + L"/DATA/node/NODE.EXE", exe).normalized == node);
+  CHECK(!firewall::ValidateNodeProgramPath(node, dir + L"\\other\\dsh_go.exe").ok);
+  CHECK(!firewall::ValidateNodeProgramPath(dir + L"\\data\\..\\data\\node\\node.exe", exe).ok);
+  CHECK(!firewall::ValidateNodeProgramPath(dir + L"\\dsh_go_tray.exe", exe).ok);
+  CHECK(DeleteFileW(node.c_str()));
+  CHECK(RemoveDirectoryW((dir + L"\\data\\node").c_str()));
+  CHECK(RemoveDirectoryW((dir + L"\\data").c_str()));
+  CHECK(RemoveDirectoryW(dir.c_str()));
 
   // Invalid paths: empty, whitespace, relative, UNC, device, non-node, injection chars, ADS.
   const wchar_t* bad_paths[] = {
@@ -97,7 +90,7 @@ void TestValidateNodeProgramPath() {
       L"C:\\data\\..\\Windows\\System32\\cmd.exe",
   };
   for (const wchar_t* bad : bad_paths) {
-    auto r = firewall::ValidateNodeProgramPath(bad);
+    auto r = firewall::ValidateNodeProgramPath(bad, exe);
     CHECK(!r.ok);
     CHECK(r.error_code == "invalid_program");
   }
@@ -209,7 +202,13 @@ void TestIsRegularFile() {
 
 }  // namespace
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+  // Optional test installation with a junction in the bundled path.
+  if (argc == 2) {
+    auto node = firewall::DefaultBundledNodePath(argv[1]);
+    CHECK(GetFileAttributesW(node.c_str()) != INVALID_FILE_ATTRIBUTES);
+    CHECK(firewall::ValidateNodeProgramPath(node, argv[1]).error_code == "invalid_program");
+  }
   TestValidateNodeProgramPath();
   TestDefaultBundledNodePath();
   TestQuoteWin32ArgRoundTrip();

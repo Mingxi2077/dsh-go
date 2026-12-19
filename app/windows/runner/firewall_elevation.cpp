@@ -15,29 +15,6 @@ bool IsAsciiAlpha(wchar_t ch) {
   return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
 }
 
-bool EndsWithNodeExe(const std::wstring& path) {
-  size_t slash = path.find_last_of(L'\\');
-  if (slash == std::wstring::npos) {
-    return false;
-  }
-  constexpr wchar_t kTarget[] = L"node.exe";
-  constexpr size_t kTargetLen = 8;
-  std::wstring base = path.substr(slash + 1);
-  if (base.size() != kTargetLen) {
-    return false;
-  }
-  for (size_t i = 0; i < kTargetLen; ++i) {
-    wchar_t c = base[i];
-    if (c >= L'A' && c <= L'Z') {
-      c = static_cast<wchar_t>(c - L'A' + L'a');
-    }
-    if (c != kTarget[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 std::wstring GetSystemNetshPath() {
   UINT required = ::GetSystemDirectoryW(nullptr, 0);
   if (required == 0) {
@@ -87,7 +64,8 @@ bool RunNetshCommand(const std::wstring& netsh_exe,
 
 }  // namespace
 
-PathValidation ValidateNodeProgramPath(const std::wstring& raw_path) {
+PathValidation ValidateNodeProgramPath(const std::wstring& raw_path,
+                                       const std::wstring& exe_path) {
   PathValidation out;
   if (raw_path.empty() || raw_path.size() > 32767) {
     out.error_code = "invalid_program";
@@ -137,16 +115,31 @@ PathValidation ValidateNodeProgramPath(const std::wstring& raw_path) {
   }
   canonical.resize(written);
 
-  if (canonical.size() < 4 || !IsAsciiAlpha(canonical[0]) ||
-      canonical[1] != L':' || canonical[2] != L'\\' ||
-      !EndsWithNodeExe(canonical)) {
+  const auto allowed = DefaultBundledNodePath(exe_path);
+  if (cleaned != canonical ||
+      CompareStringOrdinal(canonical.c_str(), -1, allowed.c_str(), -1, TRUE) != CSTR_EQUAL) {
     out.error_code = "invalid_program";
-    out.error_message = "program path must point to node.exe";
+    out.error_message = "program must be this installation's bundled node.exe";
     return out;
   }
-
+  // Check the whole chain, including junctions above the install directory.
+  for (auto end = allowed.find(L'\\', 3);; end = allowed.find(L'\\', end + 1)) {
+    DWORD attrs = GetFileAttributesW(allowed.substr(0, end).c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      out.error_code = "not_found";
+      out.error_message = "bundled node.exe was not found";
+      return out;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (end == std::wstring::npos && (attrs & FILE_ATTRIBUTE_DIRECTORY))) {
+      out.error_code = "invalid_program";
+      out.error_message = "expected a regular bundled node file without reparse points";
+      return out;
+    }
+    if (end == std::wstring::npos) break;
+  }
   out.ok = true;
-  out.normalized = std::move(canonical);
+  out.normalized = allowed;
   return out;
 }
 
@@ -217,10 +210,10 @@ std::vector<std::wstring> BuildNetshCommandLines(
 bool IsRegularFile(const std::wstring& path) {
   DWORD attrs = ::GetFileAttributesW(path.c_str());
   return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+         (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
 }
 
-std::optional<int> MaybeRunHelper() {
+std::optional<int> MaybeRunHelper(const std::wstring& exe_path) {
   int argc = 0;
   wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
   if (argv == nullptr) {
@@ -240,9 +233,9 @@ std::optional<int> MaybeRunHelper() {
     return kHelperExitInvalidArgs;
   }
 
-  PathValidation checked = ValidateNodeProgramPath(raw_program);
+  PathValidation checked = ValidateNodeProgramPath(raw_program, exe_path);
   if (!checked.ok) {
-    return kHelperExitInvalidArgs;
+    return checked.error_code == "not_found" ? kHelperExitNotFound : kHelperExitInvalidArgs;
   }
   if (!IsRegularFile(checked.normalized)) {
     return kHelperExitNotFound;

@@ -72,32 +72,45 @@ std::wstring StripTrailingSlash(std::wstring path) {
   return path;
 }
 
+enum class RunEntry { kMissing, kOwned, kOther };
+
+RunEntry ReadRunEntry(const std::wstring& exe) {
+  DWORD bytes = 0;
+  constexpr DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+  LONG status = RegGetValueW(HKEY_CURRENT_USER, kRunKeyPath, kRunValueName,
+                             flags, nullptr, nullptr, &bytes);
+  if (status == ERROR_FILE_NOT_FOUND) return RunEntry::kMissing;
+  if (status != ERROR_SUCCESS) return RunEntry::kOther;
+  std::wstring value(bytes / sizeof(wchar_t), L'\0');
+  if (RegGetValueW(HKEY_CURRENT_USER, kRunKeyPath, kRunValueName, flags,
+                   nullptr, value.data(), &bytes) != ERROR_SUCCESS) return RunEntry::kOther;
+  value.resize(wcslen(value.c_str()));
+  value.erase(0, value.find_first_not_of(L" \t"));
+  value.erase(value.find_last_not_of(L" \t") + 1);
+  auto matches = [&value](const std::wstring& path) {
+    return !_wcsicmp(value.c_str(), path.c_str()) ||
+           !_wcsicmp(value.c_str(), (path + L" --minimized").c_str());
+  };
+  return matches(L"\"" + exe + L"\"") || (exe.find(L' ') == exe.npos && matches(exe))
+             ? RunEntry::kOwned : RunEntry::kOther;
+}
+
 }  // namespace
 
-bool GetAutoStart() {
-  HKEY key = nullptr;
-  if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE,
-                      &key) != ERROR_SUCCESS) {
-    return false;
-  }
-  DWORD type = 0;
-  DWORD size = 0;
-  LONG query = ::RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr,
-                                  &size);
-  ::RegCloseKey(key);
-  return query == ERROR_SUCCESS &&
-         (type == REG_SZ || type == REG_EXPAND_SZ) &&
-         size > sizeof(wchar_t);
+bool GetAutoStart(const std::wstring& exe_path) {
+  return ReadRunEntry(exe_path) == RunEntry::kOwned;
 }
 
 bool SetAutoStart(bool enabled, const std::wstring& exe_path) {
+  const auto entry = ReadRunEntry(exe_path);
+  if (entry == RunEntry::kOther) return !enabled;
+  // Do not rewrite an already enabled REG_EXPAND_SZ command as REG_SZ.
+  if ((enabled && entry == RunEntry::kOwned) || (!enabled && entry == RunEntry::kMissing)) return true;
   HKEY key = nullptr;
   LONG open = ::RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr,
                                 REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr,
                                 &key, nullptr);
-  if (open != ERROR_SUCCESS) {
-    return false;
-  }
+  if (open != ERROR_SUCCESS) return false;
 
   LONG status = ERROR_SUCCESS;
   if (enabled) {
@@ -166,12 +179,12 @@ LaunchResult LaunchInstaller(const std::wstring& installer_path,
     // Preserve the live Windows auto-start state instead of letting Setup's
     // UsePreviousTasks re-enable an entry the user disabled in Settings.
     std::wstring autostart_task =
-        GetAutoStart() ? L"/MERGETASKS=autostart" : L"/MERGETASKS=!autostart";
+        GetAutoStart(install_dir + L"\\dsh_go.exe") ? L"/MERGETASKS=autostart" : L"/MERGETASKS=!autostart";
     params = L"/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS " +
              autostart_task + L" /relaunch=1 /waitpid=" +
              std::to_wstring(::GetCurrentProcessId());
   } else {
-    params = L"/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS";
+    params = L"/CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS";
   }
 
   if (!install_dir.empty()) {

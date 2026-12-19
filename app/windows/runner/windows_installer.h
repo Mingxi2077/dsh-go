@@ -21,8 +21,9 @@ struct LaunchResult {
   std::string error_message;
 };
 
+// Match the literal command in REG_SZ or REG_EXPAND_SZ without expanding foreign paths.
 // Reads HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DSHGo.
-bool GetAutoStart();
+bool GetAutoStart(const std::wstring& exe_path);
 
 // Writes or removes HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DSHGo.
 bool SetAutoStart(bool enabled, const std::wstring& exe_path);

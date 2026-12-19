@@ -45,10 +45,8 @@ UninstallDisplayName=DSH Go
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
 CloseApplications=yes
-RestartApplications=yes
-; Only filter the GUI binary; StopBundledHost shuts down <app>\data\node\node.exe by exact path
-; so Restart Manager never flags unrelated node.exe processes.
-CloseApplicationsFilter=dsh_go.exe
+RestartApplications=no
+CloseApplicationsFilter=dsh_go.exe,dsh_go_tray.exe
 ShowLanguageDialog=auto
 UsePreviousLanguage=yes
 UsePreviousAppDir=yes
@@ -95,7 +93,7 @@ Name: "{autoprograms}\DSH Go"; Filename: "{app}\dsh_go.exe"
 Name: "{autodesktop}\DSH Go"; Filename: "{app}\dsh_go.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DSHGo"; ValueData: """{app}\dsh_go.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DSHGo"; ValueData: """{app}\dsh_go.exe"" --minimized"; Tasks: autostart; Check: CanSetRunner
 
 [Run]
 Filename: "{app}\dsh_go.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
@@ -104,13 +102,43 @@ Filename: "{app}\dsh_go.exe"; Flags: nowait skipifnotsilent; Check: WantsSilentR
 [Code]
 const
   SYNCHRONIZE = $00100000;
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunnerName = 'DSHGo';
+  StringFlags = $10000006; // RRF_NOEXPAND | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ
+var
+  SavedRunner: String;
+  SavedRunnerType: DWORD;
+  RestoreRunner: Boolean;
 
+function RegGetValueType(Key: THandle; Subkey, Name: String; Flags: DWORD;
+  var ValueType: DWORD; Data, Size: THandle): Longint;
+  external 'RegGetValueW@advapi32.dll stdcall';
 function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
   external 'OpenProcess@kernel32.dll stdcall';
 function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+
+function OwnRunner(Value: String): Boolean;
+var
+  AppExe: String;
+begin
+  AppExe := ExpandConstant('{app}\dsh_go.exe');
+  Value := Trim(Value);
+  Result := (CompareText(Value, '"' + AppExe + '" --minimized') = 0) or
+            (CompareText(Value, '"' + AppExe + '"') = 0) or
+            ((Pos(' ', AppExe) = 0) and ((CompareText(Value, AppExe) = 0) or
+              (CompareText(Value, AppExe + ' --minimized') = 0)));
+end;
+
+function CanSetRunner: Boolean;
+var
+  Value: String;
+begin
+  Result := not RegValueExists(HKCU, RunKey, RunnerName) or
+            (RegQueryStringValue(HKCU, RunKey, RunnerName, Value) and OwnRunner(Value));
+end;
 
 function WantsSilentRelaunch: Boolean;
 begin
@@ -131,7 +159,7 @@ begin
     ProcHandle := OpenProcess(SYNCHRONIZE, False, WaitPid);
     if ProcHandle <> 0 then
     begin
-      WaitForSingleObject(ProcHandle, 8000);
+      Result := WaitForSingleObject(ProcHandle, 85000) = 0;
       CloseHandle(ProcHandle);
     end;
   end;
@@ -146,55 +174,62 @@ end;
 
 procedure StopBundledHost(const AppDir: String);
 var
-  AppNode: String;
-  PsExe: String;
-  Script: String;
+  PsExe, Script: String;
   ResultCode: Integer;
 begin
-  AppNode := AddBackslash(AppDir) + 'data\node\node.exe';
-  if not FileExists(AppNode) then
-    Exit;
-
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  if not FileExists(PsExe) then
-    Exit;
-
-  // Match ExecutablePath exactly so global/system Node processes are never touched.
-  // Avoid double quotes inside -Command so CommandLineToArgvW cannot split or corrupt paths.
+  // Pin the process handle before rechecking its path and CIM creation time.
+  // Never kill by PID or allow Restart Manager to restart the background pair.
+  // tray_ipc.h: 82s UI + 35s CLI + 8s helper overhead + 5s process exit.
   Script :=
-    '$node = [IO.Path]::GetFullPath(' + QuotePs(AppNode) + '); ' +
-    'function Get-Bundled { Get-CimInstance Win32_Process -Filter ''Name=''''node.exe'''''' -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $node) } }; ' +
-    '$procs = @(Get-Bundled); ' +
-    'if (-not $procs.Count) { exit 0 }; ' +
-    '$hostDir = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ''.dsh-go\host'' } else { $null }; ' +
-    '$statePath = if ($hostDir) { Join-Path $hostDir ''state.json'' } else { $null }; ' +
-    'if ($statePath -and (Test-Path -LiteralPath $statePath)) { ' +
-      'try { [IO.File]::WriteAllText((Join-Path $hostDir ''stop''), '''') } catch {}; ' +
-      'try { $h = (Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json).current.hash } catch { $h = $null }; ' +
-      'if ($h -match ''^[0-9a-f]{16}$'') { ' +
-        '$entry = Join-Path $hostDir (''versions\'' + $h + ''\bin\dsh-go-agents.js''); ' +
-        'if (Test-Path -LiteralPath $entry) { ' +
-          'try { ' +
-            '$psi = New-Object Diagnostics.ProcessStartInfo; ' +
-            '$psi.FileName = $node; ' +
-            '$psi.Arguments = [char]34 + $entry + [char]34 + '' stop''; ' +
-            '$psi.CreateNoWindow = $true; ' +
-            '$psi.UseShellExecute = $false; ' +
-            '$p = [Diagnostics.Process]::Start($psi); ' +
-            'if ($p -and -not $p.WaitForExit(4500)) { try { $p.Kill() } catch {} } ' +
-          '} catch {} ' +
-        '} ' +
-      '} ' +
+    '$root = [IO.Path]::GetFullPath(' + QuotePs(AppDir) + '); ' +
+    '$ErrorActionPreference = ''Stop''; ' +
+    '$tray = Join-Path $root ''dsh_go_tray.exe''; $ui = Join-Path $root ''dsh_go.exe''; ' +
+    '$node = Join-Path $root ''data\node\node.exe''; ' +
+    'function Owned($path) { ' +
+    '  $filter = ''Name='''''' + [IO.Path]::GetFileName($path) + ''''''''; ' +
+    '  foreach ($row in Get-CimInstance Win32_Process -Filter $filter) { ' +
+    '    if ($row.ExecutablePath -ine $path) { continue }; ' +
+    '    $p = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue; ' +
+    '    if (!$p) { continue }; ' +
+    '    try { ' +
+    '      $null = $p.Handle; ' +
+    '      if ($p.Path -ieq $path -and [math]::Abs(($p.StartTime - $row.CreationDate).Ticks) -lt 10) { $p } ' +
+    '    } catch [InvalidOperationException] { if (!$p.HasExited) { throw } } ' +
+    '  } ' +
     '}; ' +
-    'for ($i = 0; $i -lt 2; $i++) { ' +
-      '$procs = @(Get-Bundled); ' +
-      'if (-not $procs.Count) { break }; ' +
-      '$ids = @($procs | ForEach-Object { $_.ProcessId }); ' +
-      '$procs | Sort-Object { $ids -contains $_.ParentProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
-      'if ($i -eq 0) { Start-Sleep -Milliseconds 200 } ' +
-    '}';
-
-  Exec(PsExe, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    'function Graceful($p, $ms) { ' +
+    '  if (!$p.WaitForExit($ms)) { $p.Kill(); $null = $p.WaitForExit(5000); throw ''Stop timed out'' }; ' +
+    '  if ($p.ExitCode -ne 0) { throw (''Stop exit code '' + $p.ExitCode) } ' +
+    '}; ' +
+    'function Finish($p, $ms) { ' +
+    '  if (!$p.WaitForExit($ms)) { $p.Kill(); if (!$p.WaitForExit(5000)) { throw ''Process still running'' } } ' +
+    '}; ' +
+    '$trays = @(Owned $tray); ' +
+    'if ($trays.Count) { ' +
+    '  $helper = Start-Process -FilePath $tray -ArgumentList ''--stop-tray'' -WindowStyle Hidden -PassThru; ' +
+    '  Graceful $helper 130000 ' +
+    '}; ' +
+    'foreach ($p in @(Owned $ui) + @(Owned $tray)) { Finish $p 85000 }; ' +
+    '$nodes = @(Owned $node); ' +
+    'if ($nodes.Count) { ' +
+    '  $base = Join-Path $env:USERPROFILE ''.dsh-go''; ' +
+    '  $state = Join-Path $base ''host\state.json''; $live = Join-Path $base ''agents\host.json''; ' +
+    '  if ((Test-Path -LiteralPath $state) -and (Test-Path -LiteralPath $live) -and ' +
+    '      (Get-Content -LiteralPath $live -Raw -Encoding UTF8 | ConvertFrom-Json).program -ieq $node) { ' +
+    '    $hash = (Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json).current.hash; ' +
+    '    if ($hash -match ''^[0-9a-f]{16}$'') { ' +
+    '      $entry = Join-Path $base (''host\versions\'' + $hash + ''\bin\dsh-go-agents.js''); ' +
+    '      $argsLine = [string][char]34 + $entry + [char]34 + '' stop''; ' +
+    '      Graceful (Start-Process -FilePath $node -ArgumentList $argsLine -WindowStyle Hidden -PassThru) 40000 ' +
+    '    } ' +
+    '  }; ' +
+    '}; ' +
+    'foreach ($path in @($ui, $tray, $node)) { foreach ($p in @(Owned $path)) { Finish $p 5000 } }; ' +
+    'foreach ($path in @($ui, $tray, $node)) { if (@(Owned $path).Count) { throw (''Still running: '' + $path) } } ';
+  if not Exec(PsExe, '-NoProfile -NonInteractive -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+     or (ResultCode <> 0) then
+    RaiseException('Cannot stop DSH Go: ' + IntToStr(ResultCode));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -216,9 +251,8 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  MarkerPath: String;
-  RunValue: String;
-  AppExe: String;
+  MarkerPath, RunValue: String;
+  Restored: Boolean;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -228,13 +262,29 @@ begin
     if FileExists(MarkerPath) then
       DeleteFile(MarkerPath);
 
-    // Clean up HKCU Run entry even if auto-start was enabled inside the app
-    // rather than via Setup's task, only when it points at this install.
-    AppExe := Lowercase(ExpandConstant('{app}\dsh_go.exe'));
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DSHGo', RunValue) then
+    // An upgrade appends to older logs that still contain uninsdeletevalue.
+    if RegQueryStringValue(HKCU, RunKey, RunnerName, RunValue) then
     begin
-      if (Pos('"' + AppExe + '"', Lowercase(RunValue)) = 1) or (Lowercase(RunValue) = AppExe) then
-        RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DSHGo');
+      if OwnRunner(RunValue) then
+        RegDeleteValue(HKCU, RunKey, RunnerName)
+      else
+      begin
+        if RegGetValueType(HKCU, RunKey, RunnerName, StringFlags, SavedRunnerType, 0, 0) <> 0 then
+          RaiseException('Cannot query ' + RunnerName);
+        SavedRunner := RunValue;
+        RestoreRunner := True;
+      end;
+    end;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    if RestoreRunner and not RegValueExists(HKCU, RunKey, RunnerName) then
+    begin
+      if SavedRunnerType = 2 then
+        Restored := RegWriteExpandStringValue(HKCU, RunKey, RunnerName, SavedRunner)
+      else
+        Restored := RegWriteStringValue(HKCU, RunKey, RunnerName, SavedRunner);
+      if not Restored then RaiseException('Cannot restore ' + RunnerName);
     end;
   end;
 end;

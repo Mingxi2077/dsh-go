@@ -1,0 +1,21 @@
+[package]
+name = "dsh-protocol"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsh-types.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+serde.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+snow = "0.10"
+curve25519-dalek = "5"
+subtle = "2"
+tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "sync", "macros", "time"] }
+if-addrs = "0.14"
+url = "2"
+indexmap = "2"
+tempfile = "3"

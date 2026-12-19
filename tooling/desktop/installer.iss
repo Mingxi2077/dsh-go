@@ -46,7 +46,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
 CloseApplications=yes
 RestartApplications=yes
-; Only filter the GUI binary; StopBundledHost shuts down <app>\data\node\node.exe by exact path
+; Only filter the GUI binary; StopBundledHost matches Node and Rust by exact path
 ; so Restart Manager never flags unrelated node.exe processes.
 CloseApplicationsFilter=dsh_go.exe
 ShowLanguageDialog=auto
@@ -147,22 +147,63 @@ end;
 procedure StopBundledHost(const AppDir: String);
 var
   AppNode: String;
+  AppRust: String;
   PsExe: String;
   Script: String;
   ResultCode: Integer;
 begin
   AppNode := AddBackslash(AppDir) + 'data\node\node.exe';
-  if not FileExists(AppNode) then
+  AppRust := AddBackslash(AppDir) + 'data\host\dsh-agent-host.exe';
+  if not FileExists(AppNode) and not FileExists(AppRust) then
     Exit;
 
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   if not FileExists(PsExe) then
     Exit;
 
-  // Match ExecutablePath exactly so global/system Node processes are never touched.
-  // Avoid double quotes inside -Command so CommandLineToArgvW cannot split or corrupt paths.
+  // Decode Windows argv, not substrings in other quoted arguments. Keep literal double quotes out of -Command.
+  // Hold the original process handle across stop so PID reuse cannot redirect the wait or kill.
   Script :=
+    '$rust = [IO.Path]::GetFullPath(' + QuotePs(AppRust) + '); ' +
+    '$hosts = @(Get-CimInstance Win32_Process -Filter ''Name=''''dsh-agent-host.exe'''''' | Where-Object { $_.ExecutablePath -ieq $rust }); ' +
+    'if ($hosts.Count) { ' +
+      'Add-Type -Namespace Setup -Name Argv -MemberDefinition (''[DllImport(@shell32.dll@, CharSet=CharSet.Unicode)] public static extern IntPtr CommandLineToArgvW(string cmd, out int count);''.Replace([char]64, [char]34)) -ErrorAction Stop; ' +
+      'function Read-Argv($line) { ' +
+        '$count = 0; ' +
+        '$ptr = [Setup.Argv]::CommandLineToArgvW($line, [ref]$count); ' +
+        'if ($ptr -eq [IntPtr]::Zero) { throw ''Invalid host command line'' }; ' +
+        'try { ' +
+          'for ($i = 1; $i -lt $count; $i++) { ' +
+            '[Runtime.InteropServices.Marshal]::PtrToStringUni([Runtime.InteropServices.Marshal]::ReadIntPtr($ptr, $i * [IntPtr]::Size)) ' +
+          '} ' +
+        '} finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) } ' +
+      '}; ' +
+      'function Quote-Path($path) { [char]34 + ($path -replace ''(\\+)$'', ''$1$1'') + [char]34 }; ' +
+      'foreach ($instance in $hosts) { ' +
+        '$target = Get-Process -Id $instance.ProcessId -ErrorAction SilentlyContinue; ' +
+        'if (!$target -or $target.Path -ine $rust) { continue }; ' +
+        '[void]$target.Handle; ' +
+        'if ($instance.CommandLine) { ' +
+          '$argv = @(Read-Argv $instance.CommandLine); ' +
+          '$cmd = ''stop --expect-exe '' + (Quote-Path $rust); ' +
+          'for ($i = 0; $i -lt $argv.Count; $i++) { ' +
+            'if ($argv[$i] -ceq ''--data'') { $data = $argv[$i+1] } ' +
+            'elseif ($argv[$i] -cmatch ''^--data=(.*)$'') { $data = $Matches[1] } ' +
+            'else { continue }; ' +
+            'if (!$data) { $cmd = $null; break }; ' +
+            '$cmd += '' --data '' + (Quote-Path $data); ' +
+            'break ' +
+          '}; ' +
+          'if ($cmd) { ' +
+            '$stop = Start-Process -FilePath $rust -ArgumentList $cmd -WindowStyle Hidden -PassThru; ' +
+            'if (-not $stop.WaitForExit(4500)) { $stop.Kill(); $stop.WaitForExit() } ' +
+          '} ' +
+        '}; ' +
+        'if (-not $target.WaitForExit(1500)) { $target.Kill(); $target.WaitForExit() } ' +
+      '} ' +
+    '}; ' +
     '$node = [IO.Path]::GetFullPath(' + QuotePs(AppNode) + '); ' +
+    'if (-not (Test-Path -LiteralPath $node)) { exit 0 }; ' +
     'function Get-Bundled { Get-CimInstance Win32_Process -Filter ''Name=''''node.exe'''''' -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $node) } }; ' +
     '$procs = @(Get-Bundled); ' +
     'if (-not $procs.Count) { exit 0 }; ' +

@@ -480,6 +480,18 @@ void main() {
       expect(exitCodes, [0]);
     });
 
+    test('explicit quit with a host tray still saves drafts and stops the host once', () async {
+      final events = <String>[];
+      final window = DesktopWindow.instance;
+      await window.setHostTray(true, flushDrafts: () async => events.add('drafts'));
+      window.onBeforeQuit = () async => events.add('stop');
+      await window.quit();
+      await window.quit();
+      expect(events, ['drafts', 'stop']);
+      expect(wmCalls.map((c) => c.method), containsAllInOrder(['hide', 'destroy']));
+      expect(exitCodes, [0]);
+    });
+
     test('failing or hanging onBeforeQuit still destroys the window and exits', () async {
       await DesktopWindow.instance.debugInitTray();
       DesktopWindow.instance.onBeforeQuit = () async => throw StateError('boom');
@@ -595,7 +607,10 @@ class _ReadyLocalHost extends LocalHost {
   final AgentHostPlace ready;
 
   @override
-  Future<AgentHostPlace> ensure() async => ready;
+  String? get program => place.bundledNode;
+
+  @override
+  Future<AgentHostPlace> ensure({bool reconnect = false}) async => ready;
 }
 
 class _FakeWindowsFirewall extends WindowsFirewallChannel {

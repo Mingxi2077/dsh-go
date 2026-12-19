@@ -6,7 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app.dart';
-import 'desktop/local_computer.dart' show LocalComputerController, localHostProvider, thisComputerOverrides;
+import 'desktop/local_computer.dart'
+    show LocalComputerController, LocalHostPlace, localHostPlaceProvider, localHostProvider, thisComputerOverrides;
 import 'desktop/platform.dart';
 import 'desktop/this_computer.dart' show thisComputerProvider;
 import 'desktop/ui/window_controls.dart' show windowControlsProvider;
@@ -55,9 +56,17 @@ Future<void> _startApp([List<String> args = const []]) async {
   // through AnnotatedRegion(dshSystemOverlay(...)).
   if (isDesktop) {
     // No system bars to colour; the window is set up (frameless, remembered place, tray) first.
-    await DesktopWindow.instance.init(startMinimized: args.contains('--minimized'));
+    final local = LocalHostPlace.ofThisComputer();
+    await DesktopWindow.instance.init(
+      startMinimized: args.contains('--minimized'),
+      deferTray: local.bundledRustHost != null,
+    );
     final container = ProviderContainer(
-      overrides: [...thisComputerOverrides(), windowControlsProvider.overrideWithValue(DesktopWindow.instance)],
+      overrides: [
+        localHostPlaceProvider.overrideWithValue(local),
+        ...thisComputerOverrides(window: DesktopWindow.instance),
+        windowControlsProvider.overrideWithValue(DesktopWindow.instance),
+      ],
     );
     DesktopWindow.instance.onBeforeQuit = () => container.exists(thisComputerProvider)
         ? (container.read(thisComputerProvider.notifier) as LocalComputerController).stopForQuit()

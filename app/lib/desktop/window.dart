@@ -1,6 +1,6 @@
 // The desktop window (docs/design/desktop.md): no system title bar, a minimum size, where it
-// was last, and a tray icon that keeps the app, and the host behind it, running when the window
-// is closed. The screens draw their own title bar and use this for what it does:
+// was last, and a tray icon unless the independent host owns it.
+// The screens draw their own title bar:
 //
 //   DesktopWindow.instance.dragArea(child: ...)   the bar's empty part moves the window
 //   .minimize() / .toggleMaximize() / .close()    the system buttons; close hides to the tray
@@ -64,6 +64,11 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   bool _pairPending = false;
   bool _updateCheckPending = false;
   bool _trayReady = false;
+  bool _deferredMinimized = false;
+  Future<void> Function()? _flushDrafts;
+  Future<void> Function(Map<String, String>)? _updateHostTray;
+  Future<String?> Function()? _takeHostAction;
+  Future<String?> Function()? _takingAction;
   bool _nativeWindowsTray = false;
   bool _softwareRender = false;
   bool _switchingRenderMode = false;
@@ -72,7 +77,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   Timer? _saveBounds;
   SharedPreferences? _prefs;
 
-  /// Runs once right before the window is destroyed and the process exits (not when hiding to the tray).
+  /// Stops the host on explicit quit, not when hiding or releasing just the UI.
   Future<void> Function()? onBeforeQuit;
 
   @visibleForTesting
@@ -115,17 +120,14 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   }
 
   /// Sets the window up and shows it where it was. Call once, before `runApp`.
-  Future<void> init({bool startMinimized = false}) async {
+  Future<void> init({bool startMinimized = false, bool deferTray = false}) async {
     if (!isDesktop) return;
     final prefs = _prefs = await SharedPreferences.getInstance();
     closeToTray.value = prefs.getBool(_closeToTrayKey) ?? true;
     await _syncAutoStart();
     // Resolve startup language before creating the tray menu so English systems never start with Chinese labels.
     AppLocale.use(
-      AppLocale.resolve(
-        AppLanguageController.initial.locale,
-        WidgetsBinding.instance.platformDispatcher.locales,
-      ),
+      AppLocale.resolve(AppLanguageController.initial.locale, WidgetsBinding.instance.platformDispatcher.locales),
     );
     await windowManager.ensureInitialized();
     await windowManager.setPreventClose(true);
@@ -150,9 +152,31 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
       },
     );
     isMaximized.value = !startMinimized && maximized;
-    await _initTray();
-    if (startMinimized && !_trayReady) {
-      await bringForward();
+    _deferredMinimized = startMinimized;
+    if (!deferTray) await _useFlutterTray();
+  }
+
+  Future<void> _useFlutterTray() async {
+    if (!_trayReady) await _initTray();
+    if (_deferredMinimized && !_trayReady) await bringForward();
+    _deferredMinimized = false;
+  }
+
+  Future<void> setHostTray(
+    bool hostOwnsTray, {
+    required Future<void> Function() flushDrafts,
+    Future<void> Function(Map<String, String>)? updateMenu,
+    Future<String?> Function()? takeAction,
+  }) async {
+    if (_quitting) return;
+    _flushDrafts = hostOwnsTray ? flushDrafts : null;
+    _updateHostTray = hostOwnsTray ? updateMenu : null;
+    _takeHostAction = hostOwnsTray ? takeAction : null;
+    if (hostOwnsTray) {
+      _deferredMinimized = false;
+      await _destroyTray();
+    } else {
+      await _useFlutterTray();
     }
   }
 
@@ -216,9 +240,15 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     }
   }
 
-  /// The close button: to the tray if that is on and there is one, else quit.
+  /// A host-owned tray can relaunch the UI without retaining a hidden Flutter process.
   @override
-  void close() => unawaited(closeToTray.value && _trayReady ? windowManager.hide() : quit());
+  void close() {
+    if (closeToTray.value && _trayReady) {
+      unawaited(windowManager.hide());
+    } else {
+      unawaited(_exit(keepHost: closeToTray.value && _flushDrafts != null));
+    }
+  }
 
   /// Shows the window and brings it to the front, from the tray or a second start.
   Future<void> bringForward() async {
@@ -227,42 +257,32 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     await windowManager.focus();
   }
 
-  Future<void> quit() async {
+  Future<void> quit() => _exit(keepHost: false);
+
+  Future<void> _exit({required bool keepHost}) async {
     if (_quitting) return;
     _quitting = true;
-    try {
-      await _saveNow();
-    } on Object {
-      // Saving bounds must never block exiting.
-    }
-    try {
-      // Hide immediately so the window never lingers frozen or shows "Not Responding" during teardown.
-      await windowManager.hide();
-    } on Object {
-      // Ignore if the window channel is already gone.
-    }
-    await _destroyTray();
-    // Run before windowManager.destroy() so Win32 WM_QUIT cannot end the process before cleanup finishes.
-    final beforeQuit = onBeforeQuit;
-    if (beforeQuit != null) {
+    Future<void> step(Future<void> Function() action, [Duration timeout = const Duration(seconds: 2)]) async {
       try {
-        await beforeQuit().timeout(debugBeforeQuitTimeout);
-      } on Object {
-        // Stopping background work must never block exiting.
+        await action().timeout(timeout);
+      } on Object catch (error) {
+        debugPrint('Desktop quit: $error');
       }
     }
-    windowManager.removeListener(this);
+
     try {
-      await windowManager.setPreventClose(false);
-      await windowManager.destroy();
-    } on Object {
-      // Fall through to process exit if the window channel is already gone.
+      await Future.wait([step(windowManager.hide), step(_saveNow), if (_flushDrafts case final flush?) step(flush)]);
+      await step(_destroyTray);
+      // WM_QUIT can end the process as soon as destroy runs. Only explicit quit/update stops the host.
+      final beforeQuit = onBeforeQuit;
+      if (!keepHost && beforeQuit != null) await step(beforeQuit, debugBeforeQuitTimeout);
+      windowManager.removeListener(this);
+      await step(() => windowManager.setPreventClose(false));
+      await step(windowManager.destroy);
+      if (debugQuitGrace > Duration.zero) await Future<void>.delayed(debugQuitGrace);
+    } finally {
+      debugExit(0);
     }
-    // Give the Win32 message loop a brief turn to unwind WM_QUIT cleanly; fallback for runners that do not exit.
-    if (debugQuitGrace > Duration.zero) {
-      await Future<void>.delayed(debugQuitGrace);
-    }
-    debugExit(0);
   }
 
   Future<Rect?> _storedBounds(SharedPreferences prefs) async {
@@ -283,15 +303,30 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
 
   bool get _useNativeWindowsTray => debugUseNativeWindowsTray ?? Platform.isWindows;
 
+  String _renderLabel(L10n l10n) =>
+      _softwareRender ? l10n.desktopWindowTrayHardwareRender : l10n.desktopWindowTraySoftwareRender;
+
+  Map<String, String> _hostMenu(L10n l10n) => {
+    'open': l10n.desktopWindowTrayOpen,
+    'pair': l10n.desktopWindowTrayPair,
+    'checkUpdate': l10n.desktopWindowTrayCheckUpdate,
+    'renderMode': _renderLabel(l10n),
+    'autostart': l10n.desktopAutoStart,
+    'quit': l10n.desktopWindowTrayQuit,
+  };
+
+  Future<Map<String, String>> hostTrayMenu() async {
+    // The Rust path skips _initTray, so read the effective mode before registering.
+    if (_useNativeWindowsTray) await _syncRenderMode();
+    return _hostMenu(_trayLocale == null ? appL10n : AppLocale.lookup(_trayLocale!));
+  }
+
   List<Map<String, Object?>> _nativeMenuItems(L10n l10n) => [
     {'key': 'open', 'label': l10n.desktopWindowTrayOpen},
     {'key': 'pair', 'label': l10n.desktopWindowTrayPair},
     {'key': 'check_update', 'label': l10n.desktopWindowTrayCheckUpdate},
     {'separator': true},
-    {
-      'key': 'toggle_render_mode',
-      'label': _softwareRender ? l10n.desktopWindowTrayHardwareRender : l10n.desktopWindowTraySoftwareRender,
-    },
+    {'key': 'toggle_render_mode', 'label': _renderLabel(l10n)},
     {'separator': true},
     {'key': 'quit', 'label': l10n.desktopWindowTrayQuit},
   ];
@@ -308,13 +343,14 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   }
 
   Future<void> _toggleRenderModeAndRestart() async {
-    if (_quitting || _switchingRenderMode || !_nativeWindowsTray) return;
+    if (_quitting || _switchingRenderMode || (!_nativeWindowsTray && _updateHostTray == null)) return;
     _switchingRenderMode = true;
     final nextMode = _softwareRender ? 'auto' : 'software';
     try {
       final ok = await _windowsChannel.invokeMethod<bool>('setRenderMode', {'mode': nextMode, 'restart': true});
       if (ok == true) {
         _softwareRender = nextMode == 'software';
+        if (_updateHostTray != null) await refreshTrayMenu(locale: _trayLocale);
         await quit();
       }
     } on Object catch (e, s) {
@@ -397,8 +433,12 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
 
   Future<void> refreshTrayMenu({Locale? locale}) async {
     _trayLocale = locale;
-    if (!_trayReady) return;
     final l10n = locale == null ? appL10n : AppLocale.lookup(locale);
+    if (_updateHostTray case final update?) {
+      await update(_hostMenu(l10n));
+      return;
+    }
+    if (!_trayReady) return;
     try {
       if (_nativeWindowsTray) {
         await _windowsChannel.invokeMethod<void>('trayUpdate', {
@@ -411,6 +451,32 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
       }
     } on Object {
       // Keep running if the tray shell cannot be updated.
+    }
+  }
+
+  void handleHostTrayAction(String action) {
+    if (_quitting) return;
+    switch (action) {
+      case 'pair':
+        _handleTrayAction('pair');
+      case 'check-update':
+        _handleTrayAction('check_update');
+      case 'toggle-render':
+        _handleTrayAction('toggle_render_mode');
+    }
+  }
+
+  @override
+  Future<void> onWindowFocus() async {
+    final take = _takeHostAction;
+    if (_quitting || take == null || identical(take, _takingAction)) return;
+    // A replacement connection must not wait for, or consume, the previous reply.
+    _takingAction = take;
+    try {
+      final action = await take();
+      if (identical(take, _takeHostAction) && action != null && action.isNotEmpty) handleHostTrayAction(action);
+    } finally {
+      if (identical(take, _takingAction)) _takingAction = null;
     }
   }
 
@@ -466,6 +532,10 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     autoStart.value = false;
     isMaximized.value = false;
     onBeforeQuit = null;
+    _flushDrafts = null;
+    _updateHostTray = null;
+    _takeHostAction = _takingAction = null;
+    _deferredMinimized = false;
     debugUseNativeWindowsTray = null;
     debugExit = exit;
     debugQuitGrace = const Duration(seconds: 2);

@@ -50,7 +50,7 @@ abstract class ThisComputerController extends Notifier<ThisComputer> {
   Future<void> remove(String deviceId);
 
   /// Elevates (Windows UAC, after user consent) to add the Private-network inbound allow rule
-  /// for the bundled `node.exe` and refreshes [GatewayState.firewall].
+  /// for the bundled host executable and refreshes [GatewayState.firewall].
   Future<WindowsFirewallResult> allowFirewall() async => const WindowsFirewallResult.unavailable();
 
   /// Re-reads [GatewayState.firewall] from the host without elevating.

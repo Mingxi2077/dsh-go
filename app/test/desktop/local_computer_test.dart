@@ -36,7 +36,7 @@ class _RestartingHost extends LocalHost {
   var attempts = 0;
 
   @override
-  Future<AgentHostPlace> ensure() async => switch (++attempts) {
+  Future<AgentHostPlace> ensure({bool reconnect = false}) async => switch (++attempts) {
     1 => up,
     2 => failed.future,
     _ => resumed.future,
@@ -55,7 +55,7 @@ class _StoppableHost extends LocalHost {
   var stops = 0;
 
   @override
-  Future<AgentHostPlace> ensure() async {
+  Future<AgentHostPlace> ensure({bool reconnect = false}) async {
     ensures++;
     return up;
   }

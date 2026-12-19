@@ -25,14 +25,14 @@ import { randomBytes } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { before, RoomLog } from '../hive/room.js';
+import { before, RoomLog, TALK_KEPT } from '../hive/room.js';
 import { AgentError } from './errors.js';
 import { PeerError, STILL } from './peers.js';
 import { decodeAttachments, FILE_LIMITS, madeType, RoomFiles } from './room-files.js';
 import { seatName } from './room-names.js';
 
 const BUDGET = 60; // wakes and asks a room may lead to before the person speaks again
-const TALK_KEPT = 500, TEXT_KEPT = 4_000;
+const TEXT_KEPT = 4_000;
 const KEEP_ROOMS = 30 * 24 * 3600_000;
 const JOIN_WAIT_MS = 5_000;
 const YOU = 'you';
@@ -107,16 +107,20 @@ const isDeadSessionError = why => /\bsession\b[\s\S]*\bnot found\b/i.test(String
 /** The file is what it was or what it is to be, never some of each. */
 const replace = async (file, text) => { await writeFile(`${file}.new`, text, { mode: 0o600 }); await rename(`${file}.new`, file); };
 const lines = list => list.map(row => `${JSON.stringify(row)}\n`).join('');
+const parseRow = line => {
+  try {
+    const entry = JSON.parse(line);
+    if (entry && typeof entry === 'object') return entry;
+  } catch { /* ignore truncated or corrupt line */ }
+};
 const rows = text => {
   const parsed = [];
   const committed = new Set();
   for (const line of text.split('\n')) {
     if (!line) continue;
-    try {
-      const entry = JSON.parse(line);
-      if (typeof entry?.commit === 'string') committed.add(entry.commit);
-      else if (entry && typeof entry === 'object') parsed.push(entry);
-    } catch { /* ignore truncated or corrupt line */ }
+    const entry = parseRow(line);
+    if (typeof entry?.commit === 'string') committed.add(entry.commit);
+    else if (entry) parsed.push(entry);
   }
   const out = [];
   for (const entry of parsed) {
@@ -150,12 +154,6 @@ async function appendBatch(file, list) {
   } finally {
     await fh.close();
   }
-}
-function cloneLog(log) {
-  const copy = new RoomLog(log.node);
-  copy.clock = log.clock;
-  copy.records = new Map(log.records);
-  return copy;
 }
 
 export class Rooms {
@@ -253,7 +251,7 @@ export class Rooms {
       if (told && typeof told === 'object') {
         for (const [seatId, ids] of Object.entries(told)) {
           if (!room.seats.has(seatId) || !Array.isArray(ids)) continue;
-          const kept = ids.filter(recId => typeof recId === 'string' && room.log.records.has(recId));
+          const kept = ids.filter(recId => typeof recId === 'string' && room.log.has(recId));
           if (kept.length > 0) room.told.set(seatId, new Set(kept));
         }
       }
@@ -286,7 +284,7 @@ export class Rooms {
    * persistence finish before in-memory state, feeds, or agent wakes observe the mutation.
    */
   #stage(roomId, baseRoom) {
-    const log = baseRoom ? cloneLog(baseRoom.log) : new RoomLog(this.#self);
+    const log = baseRoom ? baseRoom.log.forDrafts() : new RoomLog(this.#self);
     const seats = baseRoom ? new Map([...baseRoom.seats].map(([id, seat]) => [id, { ...seat }])) : new Map();
     const rows = [];
     const steps = [];
@@ -443,7 +441,7 @@ export class Rooms {
 
   #room(id) {
     const room = { id, log: new RoomLog(this.#self), seats: new Map(), ctx: { spent: 0, lent: 0, limit: BUDGET, room: id },
-      haltSeq: 0, chatSeq: 0, committing: 0, offerPending: false, deferred: [], tried: new Set(), passed: new Set(), started: new Set(), offers: new Map(), nudged: new Set(), told: new Map(), finishing: undefined, openingDone: false, read: new Map(), later: [], waiters: [] };
+      haltSeq: 0, committing: 0, offerPending: false, deferred: [], tried: new Set(), passed: new Set(), started: new Set(), offers: new Map(), nudged: new Set(), told: new Map(), finishing: undefined, openingDone: false, read: new Map(), later: [], waiters: [] };
     this.#rooms.set(id, room);
     return room;
   }
@@ -451,6 +449,8 @@ export class Rooms {
   /** False when it was known. */
   #take(room, record) {
     if (!room.log.know(record)) return false;
+    // Journal late first deliveries below the cutoff, but don't republish them.
+    if (!room.log.records.has(record.id)) return true;
     // Keep room.seats in RoomLog.seats() deterministic before() order so all hosts agree on #leads/#finish.
     if (record.seat || record.seatMode || record.seatRebind || record.seatRemove) {
       const prevSeats = room.seats;
@@ -500,11 +500,9 @@ export class Rooms {
       room.told.clear();
     }
     if (record.finished && room.finishing?.count === record.finished) room.finishing = undefined;
-    // Rotate only ordinary chat: a new reader needs every task branch. The full log
-    // still serves read-back, deduplication and the other hosts' 'after' references.
-    const chat = record.say && !record.start && !record.about && !record.files?.length;
-    const slot = chat ? `say/${room.chatSeq++ % TALK_KEPT}` : undefined;
-    this.#node.feed(`t/${room.id}`).append(record, chat ? { k: slot, x: slot } : undefined);
+    const slot = room.log.chatSlot;
+    const key = slot === undefined ? undefined : `say/${slot}`;
+    this.#node.feed(`t/${room.id}`).append(record, key ? { k: key, x: key } : undefined);
     this.#notifyWaiters(room);
     return true;
   }
@@ -749,7 +747,7 @@ export class Rooms {
   /** False while a record it is about has yet to arrive. */
   #follow(room, { host, after, wake, passed }) {
     if (room.log.deleted) return true;
-    if (!room.log.records.has(after)) return false;
+    if (!room.log.has(after)) return false;
     if (!wake && !passed) return true;
     const seat = room.seats.get(wake?.seat ?? passed);
     if (!seat) return true;
@@ -1735,8 +1733,38 @@ export class Rooms {
       .map(([room, fresh]) => [`Said in ${this.#address(room)} since you last looked:`, ...fresh].join('\n')).join('\n\n') || undefined;
   }
 
+  // Read old pages from the journal without bringing the entire room back into memory.
+  async #history(room, cursor, count) {
+    await this.#writing;
+    const file = await open(join(this.#dir, 'rooms.jsonl'), 'r');
+    const page = new Map(), pending = new Map(), committed = new Set();
+    const include = record => {
+      page.set(record.id, record);
+      if (page.size > count) {
+        const oldest = [...page.values()].reduce((a, b) => before(a, b) < 0 ? a : b);
+        page.delete(oldest.id);
+      }
+    };
+    try {
+      for await (const line of file.readLines()) {
+        const row = parseRow(line);
+        // Commit sentinels have no room; only buffer candidate messages until their own commit.
+        if (typeof row?.commit === 'string') {
+          committed.add(row.commit);
+          for (const record of pending.get(row.commit) ?? []) include(record);
+          pending.delete(row.commit);
+          continue;
+        }
+        if (row?.room !== room.id || !row.record?.say || before(row.record, cursor) >= 0) continue;
+        if (row.tx === undefined || committed.has(row.tx)) include(row.record);
+        else (pending.get(row.tx) ?? pending.set(row.tx, []).get(row.tx)).push(row.record);
+      }
+    } finally { await file.close(); }
+    return [...page.values()].sort(before);
+  }
+
   /** What was said in a room, oldest first, for a member that looks back. */
-  read(key, address, { count = 5, before } = {}) {
+  async read(key, address, { count = 5, before } = {}) {
     const [, rawId, named] = address.split('/');
     const room = this.#known(stripHost(rawId), key), seat = this.#seatOf(room, key);
     if (!seat) throw new PeerError(`you are not in ${this.#address(room)}`);
@@ -1746,9 +1774,17 @@ export class Rooms {
       const hidden = room.log.about?.each && !room.finishing && !this.#isFinished(room) && task.who !== seat.id;
       return [`${task.id} "${task.title}": ${task.state}${task.who ? `, ${task.who}` : ''}${task.for ? `, for ${task.for}` : ''}`, ...task.details ? [task.details] : [], ...task.result ? [hidden ? 'Result: kept from you until all are done.' : `Result:\n${task.result}`] : [], ...task.made?.length ? [`Made: ${task.made.map(({ path }) => path).join(', ')}`] : []].join('\n\n');
     }
-    const said = room.log.all().filter(record => record.say), end = before === undefined ? said.length : said.findIndex(({ id }) => id === before);
-    if (end < 0) throw new PeerError(`${this.#address(room)} has no message ${before}`);
-    const shown = said.slice(Math.max(0, end - Math.min(50, Math.max(1, Number(count) || 5))), end), one = before === undefined && Number(count) === 1;
+    const limit = Math.min(50, Math.max(1, Number(count) || 5)), one = before === undefined && Number(count) === 1;
+    let shown;
+    if (before !== undefined && room.log.hasHistory) {
+      const cursor = room.log.cursor(before);
+      if (!cursor) throw new PeerError(`${this.#address(room)} has no message ${before}`);
+      shown = await this.#history(room, cursor, limit);
+    } else {
+      const said = room.log.all().filter(record => record.say), end = before === undefined ? said.length : said.findIndex(({ id }) => id === before);
+      if (end < 0) throw new PeerError(`${this.#address(room)} has no message ${before}`);
+      shown = said.slice(Math.max(0, end - limit), end);
+    }
     if (shown.length === 0) return 'Nothing before that.';
     return shown.map(({ id, by, to, say }) => `#${id} ${by === YOU ? 'the person' : by}${to.length > 0 ? ` to ${to.map(each => (each === YOU ? 'the person' : each)).join(', ')}` : ''}: ${!one && say.length > 2_000 ? `${say.slice(0, 2_000)}… (${say.length} characters)` : say}`).join('\n\n');
   }

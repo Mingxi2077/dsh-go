@@ -298,13 +298,13 @@ void FlutterWindow::HandleAllowFirewall(
   }
 
   firewall::PathValidation checked =
-      firewall::ValidateNodeProgramPath(raw_program);
+      firewall::ValidateHostProgramPath(raw_program, exe_path);
   if (!checked.ok) {
     result->Error(checked.error_code, checked.error_message);
     return;
   }
   if (!firewall::IsRegularFile(checked.normalized)) {
-    result->Error("not_found", "bundled node.exe was not found");
+    result->Error("not_found", "bundled host was not found");
     return;
   }
 

@@ -92,7 +92,8 @@ extension AgentHostApi on DshConnection {
     final response = await get(_path, query: const {'ping': '1'}, timeout: timeout);
     final json = asMapOrEmpty(tryDecodeJson(response.text));
     if (response.statusCode == 200) {
-      if (json['v'] is int && json['version'] is String) return;
+      final version = json['version'];
+      if (json['v'] is int && json['v'] == 1 && version is String && version.trim().isNotEmpty) return;
       throw const DshProtocolException('invalid agent host ping');
     }
     throw DshHttpException(

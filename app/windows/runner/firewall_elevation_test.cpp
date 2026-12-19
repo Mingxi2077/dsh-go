@@ -44,36 +44,27 @@ std::vector<std::wstring> ParseCommandLine(const std::wstring& cmdline) {
   return args;
 }
 
-void TestValidateNodeProgramPath() {
-  // Valid paths: standard, forward slashes, spaces, parens, quotes-free punctuation, Unicode.
-  {
-    auto r = firewall::ValidateNodeProgramPath(
-        L"C:\\Program Files\\DSH Go\\data\\node\\node.exe");
-    CHECK(r.ok);
-    CHECK(r.normalized == L"C:\\Program Files\\DSH Go\\data\\node\\node.exe");
-  }
-  {
-    auto r = firewall::ValidateNodeProgramPath(
-        L"D:/Apps/DSH Go/data/node/NODE.EXE");
-    CHECK(r.ok);
-    CHECK(r.normalized == L"D:\\Apps\\DSH Go\\data\\node\\NODE.EXE");
-  }
-  {
-    const std::wstring tricky =
-        L"C:\\Users\\\u5F20\u4E09\\My & (App) '1' [2026]\\data\\node\\node.exe";
-    auto r = firewall::ValidateNodeProgramPath(tricky);
-    CHECK(r.ok);
-    CHECK(r.normalized == tricky);
-  }
-  {
-    auto r = firewall::ValidateNodeProgramPath(
-        L"C:\\a\\b\\..\\node\\node.exe");
-    CHECK(r.ok);
-    CHECK(r.normalized == L"C:\\a\\node\\node.exe");
-  }
+void TestValidateHostProgramPath() {
+  const std::wstring exe = L"D:\\Apps\\DSH Go\\dsh_go.exe";
+  auto node = firewall::ValidateHostProgramPath(
+      L"D:/Apps/DSH Go/data/node/NODE.EXE", exe);
+  CHECK(node.ok);
+  CHECK(node.normalized == L"D:\\Apps\\DSH Go\\data\\node\\node.exe");
+  auto rust = firewall::ValidateHostProgramPath(
+      L"D:\\Apps\\DSH Go\\data\\host\\dsh-agent-host.exe", exe);
+  CHECK(rust.ok);
+  CHECK(rust.normalized == L"D:\\Apps\\DSH Go\\data\\host\\dsh-agent-host.exe");
+  const std::wstring tricky = L"C:\\Users\\\u5F20\u4E09\\My & (App) '1' [2026]";
+  CHECK(firewall::ValidateHostProgramPath(tricky + L"\\data\\node\\node.exe",
+                                          tricky + L"\\dsh_go.exe").ok);
 
-  // Invalid paths: empty, whitespace, relative, UNC, device, non-node, injection chars, ADS.
   const wchar_t* bad_paths[] = {
+      L"D:\\Elsewhere\\data\\host\\dsh-agent-host.exe",
+      L"D:\\Elsewhere\\data\\node\\node.exe",
+      L"D:\\Apps\\DSH Go\\data\\host\\node.exe",
+      L"D:\\Apps\\DSH Go\\data\\node\\dsh-agent-host.exe",
+      L"D:\\Apps\\DSH Go\\data\\node\\..\\host\\dsh-agent-host.exe",
+      L"D:\\Apps\\DSH Go\\data\\host\\dsh-agent-host.exe:stream",
       L"",
       L"   ",
       L" C:\\data\\node\\node.exe",
@@ -97,7 +88,7 @@ void TestValidateNodeProgramPath() {
       L"C:\\data\\..\\Windows\\System32\\cmd.exe",
   };
   for (const wchar_t* bad : bad_paths) {
-    auto r = firewall::ValidateNodeProgramPath(bad);
+    auto r = firewall::ValidateHostProgramPath(bad, exe);
     CHECK(!r.ok);
     CHECK(r.error_code == "invalid_program");
   }
@@ -210,7 +201,7 @@ void TestIsRegularFile() {
 }  // namespace
 
 int main() {
-  TestValidateNodeProgramPath();
+  TestValidateHostProgramPath();
   TestDefaultBundledNodePath();
   TestQuoteWin32ArgRoundTrip();
   TestHelperParamsAndNetshCommands();

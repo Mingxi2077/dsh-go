@@ -35,7 +35,16 @@ void main() {
     expect(seen.single.path, '/dsh-go/v1/agent-host');
     expect(seen.single.queryParameters, {'ping': '1'});
 
-    for (other in ['<html>Welcome</html>', '{}', '{"v":"1","version":"1"}', '{"v":1,"version":1}']) {
+    for (other in [
+      '<html>Welcome</html>',
+      '{}',
+      '{"v":"1","version":"1"}',
+      '{"v":1,"version":1}',
+      '{"v":1.0,"version":"2.1.2"}',
+      '{"v":99,"version":""}',
+      '{"v":1,"version":"   "}',
+      '{"v":2,"version":"2.1.2"}',
+    ]) {
       await expectLater(connection.agentHostPing(), throwsA(isA<DshProtocolException>()));
     }
     other = null;

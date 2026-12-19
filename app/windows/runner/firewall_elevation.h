@@ -13,7 +13,7 @@ namespace firewall {
 inline constexpr wchar_t kRuleName[] = L"DSH Go \u4E3B\u673A";
 inline constexpr wchar_t kHelperFlag[] = L"--dsh-allow-firewall";
 
-// Exit codes returned by the elevated helper process (`dsh_go.exe --dsh-allow-firewall <node.exe>`).
+// Exit codes returned by the elevated helper process (`dsh_go.exe --dsh-allow-firewall <host.exe>`).
 inline constexpr int kHelperExitOk = 0;
 inline constexpr int kHelperExitInvalidArgs = 2;
 inline constexpr int kHelperExitNotFound = 3;
@@ -42,10 +42,9 @@ struct ElevationResult {
   std::string message;
 };
 
-// Validates and canonicalizes a local Windows path to `node.exe`.
-// Rejects relative/UNC/device paths, control chars, quotes, wildcards, ADS colons,
-// and any executable whose basename is not `node.exe`.
-PathValidation ValidateNodeProgramPath(const std::wstring& raw_path);
+// Both caller and elevated helper use their own runner path as the trust root.
+PathValidation ValidateHostProgramPath(const std::wstring& raw_path,
+                                       const std::wstring& exe_path);
 
 // Resolves `<dir of exe_path>\data\node\node.exe`.
 std::wstring DefaultBundledNodePath(const std::wstring& exe_path);
@@ -70,7 +69,7 @@ bool IsRegularFile(const std::wstring& path);
 // If this process was launched with `--dsh-allow-firewall`, runs the elevated
 // netsh sequence and returns the process exit code. Otherwise returns nullopt
 // so normal GUI startup proceeds.
-std::optional<int> MaybeRunHelper();
+std::optional<int> MaybeRunHelper(const std::wstring& exe_path);
 
 // Launches `exe_path` elevated via ShellExecuteExW("runas") to apply the rule
 // for |normalized_program| and waits for completion. Call from a worker thread.

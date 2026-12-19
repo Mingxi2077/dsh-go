@@ -32,10 +32,28 @@
 export const before = (a, b) => a.at[0] - b.at[0] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 const STATES = new Set(['open', 'doing', 'need', 'done']);
 
+export const TALK_KEPT = 500;
+const control = ['start', 'about', 'add', 'task', 'on', 'open', 'seat', 'seatMode', 'seatRebind', 'seatRemove', 'deleted', 'paused', 'change', 'trouble', 'afresh', 'finished'];
+const plainChat = record => 'say' in record && !record.files?.length && !control.some(key => key in record);
+
 export class RoomLog {
   records = new Map();
   clock = 0;
   #board;
+  #chats = [];
+  #evicted = new Map();
+  chatSlot;
+
+  get hasHistory() { return this.#evicted.size > 0; }
+
+  // An evicted chat still counts for duplicate deliveries and cross-host `after` references.
+  has(id) { return this.records.has(id) || this.#evicted.has(id); }
+
+  cursor(id) {
+    const record = this.records.get(id);
+    if (record?.say) return record;
+    if (this.#evicted.has(id)) return { id, at: [this.#evicted.get(id)] };
+  }
 
   constructor(node) {
     this.node = node;
@@ -47,8 +65,36 @@ export class RoomLog {
     return { id: `${at[0]}.${at[1]}.${Math.random().toString(36).slice(2, 6)}`, at, time: Date.now(), ...body };
   }
 
+  // Staged commands only draft new local records; they never replay evicted ids.
+  forDrafts() {
+    const copy = new RoomLog(this.node);
+    copy.clock = this.clock;
+    copy.records = new Map(this.records);
+    copy.#chats = this.#chats.slice();
+    return copy;
+  }
+
   know(record) {
-    if (this.records.has(record.id)) return false;
+    if (this.has(record.id)) return false;
+    this.chatSlot = undefined;
+    if (plainChat(record)) {
+      // Keep feed slots stable when a late chat sorts between two retained records.
+      let slot = this.#chats.length;
+      if (slot === TALK_KEPT) {
+        const oldest = this.#chats[0];
+        if (before(record, oldest.record) < 0) {
+          this.#evicted.set(record.id, record.at[0]);
+          return true;
+        }
+        this.#chats.shift();
+        this.#evicted.set(oldest.record.id, oldest.record.at[0]);
+        this.records.delete(oldest.record.id);
+        slot = oldest.slot;
+      }
+      const after = this.#chats.findLastIndex(chat => before(chat.record, record) < 0);
+      this.#chats.splice(after + 1, 0, { record, slot });
+      this.chatSlot = slot;
+    }
     this.records.set(record.id, record);
     this.clock = Math.max(this.clock, record.at[0]);
     this.#board = undefined;

@@ -313,6 +313,24 @@ void main() {
       expect(workspaceTitle(_w('1', '', path: '/srv/site')), 'site');
     });
 
+    test('recent parent and untitled workspace names preserve the host path syntax', () {
+      for (final (path, parent, name) in [
+        ('/', null, '/'),
+        ('/srv/demo/', '/srv', 'demo'),
+        (r'E:\Projects\Demo', r'E:\Projects', 'Demo'),
+        (r'E:\Demo', r'E:\', 'Demo'),
+        (r'E:\', null, r'E:\'),
+        ('E:/', null, 'E:/'),
+        ('E:/Demo', 'E:/', 'Demo'),
+        (r'E:\Projects/Demo\', r'E:\Projects', 'Demo'),
+        (r'E:/Projects\Demo/', 'E:/Projects', 'Demo'),
+      ]) {
+        expect(parentFolder(path), parent, reason: path);
+        expect(folderName(path), name, reason: path);
+        expect(workspaceTitle(_w('1', '', path: path)), name, reason: path);
+      }
+    });
+
     test('paths: phone storage, home, elsewhere', () {
       expect(displayPath('/sdcard', local: true), '手机存储');
       expect(displayPath('/sdcard/Documents/notes', local: true), '手机存储/Documents/notes');

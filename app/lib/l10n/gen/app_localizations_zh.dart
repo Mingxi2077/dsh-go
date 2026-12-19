@@ -25513,6 +25513,9 @@ class L10nZh extends L10n {
   String get remoteDirectoryPickerTitle => '选择文件夹';
 
   @override
+  String get remoteDirectoryChooseInFileManager => '从系统文件管理器选择';
+
+  @override
   String get remoteDirectoryChoose => '选择';
 
   @override

@@ -19,10 +19,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/l10n.dart';
+import '../remote/computer/computer_link.dart';
+import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'new_chat_modes.dart' show presetInsteadOfMissing;
 import 'read_list_cache.dart';
 import 'read_list_identity.dart';
+import 'workspace_paths.dart';
 
 // ── Host registry ────────────────────────────────────────────────────────────
 
@@ -181,9 +184,31 @@ class WorkspacesController extends Notifier<WorkspacesState> {
   /// Registers [path] (an existing absolute folder) or returns the workspace
   /// that already has it.
   Future<Workspace> add(String path) async {
-    final r = ref;
-    final result = await _requireClient.createWorkspace(path);
-    if (!r.mounted) return result.workspace;
+    final owner = ref;
+    var client = _client;
+    if (client == null) {
+      final container = ref.container;
+      final host = ref.read(activeHostProvider);
+      final connection = ref.read(activeConnectionProvider).value;
+      if (host.kind != HostKind.computer || connection == null || connection.hasDsh || connection.hostId != host.id) {
+        throw const DshTransportException('not connected');
+      }
+      final link = ref.read(hostLinkProvider(host));
+      if (link is! ComputerLink || link.currentClient != connection.client) {
+        throw const DshTransportException('workspace host unavailable');
+      }
+      await link.useDsh();
+      // The link publishes its new client before the registry receives the stream event.
+      client = link.currentClient;
+      if (container.read(activeHostProvider) != host ||
+          container.read(hostLinkProvider(host)) != link ||
+          !link.hasDsh ||
+          client == null) {
+        throw const DshTransportException('workspace host unavailable');
+      }
+    }
+    final result = await client.createWorkspace(path);
+    if (!owner.mounted || _client != client) return result.workspace;
     _removed.remove(result.workspace.workspaceId);
     _upsert(result.workspace);
     _emit();
@@ -505,8 +530,7 @@ String workspaceTitle(Workspace w) {
   final title = w.title.trim();
   if (title == 'default-workspace') return defaultWorkspaceTitle;
   if (title.isNotEmpty) return title;
-  final parts = w.path.split('/').where((p) => p.isNotEmpty);
-  return parts.isEmpty ? w.path : parts.last;
+  return folderName(w.path);
 }
 
 /// Conversations of [w] among [visible] (the drawer's list: no archived,

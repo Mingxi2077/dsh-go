@@ -342,6 +342,7 @@
   "remoteHostedErrDeleteNetwork": "No se pudo eliminar. Revisa tu conexión e inténtalo de nuevo.",
   "remoteHostedErrDelete": "No se pudo eliminar. Inténtalo más tarde.",
   "remoteDirectoryPickerTitle": "Elegir carpeta",
+  "remoteDirectoryChooseInFileManager": "Elegir en el gestor de archivos del sistema",
   "remoteDirectoryChoose": "Elegir",
   "remoteDirectoryDefault": "Directorio de trabajo predeterminado",
   "remoteDirectoryHome": "Inicio",

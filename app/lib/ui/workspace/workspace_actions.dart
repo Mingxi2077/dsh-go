@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/connection_state.dart';
 import '../../state/deepseek_import_state.dart';
+import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/workspaces_state.dart';
 import '../common/app_dialog.dart';
@@ -32,12 +33,20 @@ Future<Workspace?> addWorkspace(BuildContext context) async {
   final l10n = context.l10n;
   final container = ProviderScope.containerOf(context, listen: false);
   final messenger = ScaffoldMessenger.maybeOf(context);
+  final host = container.read(activeHostProvider);
+  final client = container.read(activeConnectionProvider).value?.client;
   final path = await showDirectoryPicker(context, title: l10n.remoteWorkspaceAdd, confirmLabel: l10n.commonAdd);
-  if (path == null) return null;
+  if (path == null ||
+      host != container.read(activeHostProvider) ||
+      client != container.read(activeConnectionProvider).value?.client) {
+    return null;
+  }
   try {
     final workspace = await container.read(workspacesProvider.notifier).add(path);
+    if (host != container.read(activeHostProvider)) return null;
     final prefs = container.read(workspacePrefsProvider.notifier);
     if (parentFolder(path) case final parent?) await prefs.remember(parent);
+    if (host != container.read(activeHostProvider)) return null;
     await prefs.select(workspace.workspaceId);
     messenger?.showBriefNotice(l10n.remoteWorkspaceAdded(workspaceTitle(workspace)));
     return workspace;

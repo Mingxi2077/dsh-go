@@ -759,6 +759,7 @@
   "remoteHostedErrDeleteNetwork": "没能删除，检查网络后重试",
   "remoteHostedErrDelete": "没能删除，稍后再试",
   "remoteDirectoryPickerTitle": "选择文件夹",
+  "remoteDirectoryChooseInFileManager": "从系统文件管理器选择",
   "remoteDirectoryChoose": "选择",
   "remoteDirectoryDefault": "默认工作目录",
   "remoteDirectoryHome": "主目录",

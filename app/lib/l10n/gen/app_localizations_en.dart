@@ -26669,6 +26669,9 @@ class L10nEn extends L10n {
   String get remoteDirectoryPickerTitle => 'Choose folder';
 
   @override
+  String get remoteDirectoryChooseInFileManager => 'Choose in File Manager';
+
+  @override
   String get remoteDirectoryChoose => 'Choose';
 
   @override

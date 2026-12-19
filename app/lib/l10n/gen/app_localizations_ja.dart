@@ -25585,6 +25585,9 @@ class L10nJa extends L10n {
   String get remoteDirectoryPickerTitle => 'フォルダを選択';
 
   @override
+  String get remoteDirectoryChooseInFileManager => 'システムのファイルマネージャーで選択';
+
+  @override
   String get remoteDirectoryChoose => '選択';
 
   @override

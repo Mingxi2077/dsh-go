@@ -25633,6 +25633,9 @@ class L10nKo extends L10n {
   String get remoteDirectoryPickerTitle => '폴더 선택';
 
   @override
+  String get remoteDirectoryChooseInFileManager => '시스템 파일 관리자에서 선택';
+
+  @override
   String get remoteDirectoryChoose => '선택';
 
   @override

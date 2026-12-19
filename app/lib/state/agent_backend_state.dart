@@ -293,9 +293,23 @@ final activeAgentBackendProvider = Provider<String?>((ref) {
   return ref.watch(knownAgentsProvider).firstOrNull?.id;
 });
 
-/// The folder a new agent session starts in: the drawer's workspace, else the
-/// Host's default (null: the Host's home).
+// A local agent can use a directory without registering it with DSH.
+class AgentFolder extends Notifier<String?> {
+  @override
+  String? build() {
+    ref.watch(activeHostProvider);
+    ref.watch(workspacePrefsProvider.select((p) => p.selected));
+    return null;
+  }
+
+  void select(String path) => state = path;
+}
+
+final agentFolderProvider = NotifierProvider<AgentFolder, String?>(AgentFolder.new);
+
+/// An explicit agent folder takes precedence over the drawer's workspace and the host default.
 final agentNewChatCwdProvider = Provider<String?>((ref) {
+  if (ref.watch(agentFolderProvider) case final folder?) return folder;
   final workspace = ref.watch(selectedWorkspaceProvider);
   if (workspace != null) return workspace.path;
   // On this computer the connection has no working directory; avoid triggering

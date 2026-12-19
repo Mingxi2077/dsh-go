@@ -6,6 +6,8 @@ import 'package:dsh_client/dsh_client.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/local_paths.dart';
 
+export '../../state/workspace_paths.dart';
+
 /// Where the phone's shared storage appears inside the engine
 /// (`PhoneStorage.GUEST_PATH`).
 const phoneStorageRoot = '/sdcard';
@@ -28,20 +30,6 @@ String displayPath(String path, {required bool local, String? home}) {
     if (path.startsWith('$base/')) return '~/${path.substring(base.length + 1)}';
   }
   return path;
-}
-
-/// The folder that contains [path] (POSIX), or null at the root.
-String? parentFolder(String path) {
-  final trimmed = path.length > 1 && path.endsWith('/') ? path.substring(0, path.length - 1) : path;
-  final cut = trimmed.lastIndexOf('/');
-  if (cut < 0 || trimmed == '/') return null;
-  return cut == 0 ? '/' : trimmed.substring(0, cut);
-}
-
-/// Last segment of [path] (the path itself at the root).
-String folderName(String path) {
-  final parts = path.split('/').where((p) => p.isNotEmpty);
-  return parts.isEmpty ? path : parts.last;
 }
 
 /// A valid single folder name, else why not (shown under the field).

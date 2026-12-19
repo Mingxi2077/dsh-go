@@ -7755,6 +7755,7 @@
   "remoteHostedErrDeleteNetwork": "삭제하지 못했어요. 네트워크를 확인한 뒤 다시 시도하세요.",
   "remoteHostedErrDelete": "삭제하지 못했어요. 잠시 후 다시 시도하세요.",
   "remoteDirectoryPickerTitle": "폴더 선택",
+  "remoteDirectoryChooseInFileManager": "시스템 파일 관리자에서 선택",
   "remoteDirectoryChoose": "선택",
   "remoteDirectoryDefault": "기본 작업 디렉터리",
   "remoteDirectoryHome": "홈",

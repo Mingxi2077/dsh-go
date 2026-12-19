@@ -27769,6 +27769,9 @@ class L10nRu extends L10n {
   String get remoteDirectoryPickerTitle => 'Выбор папки';
 
   @override
+  String get remoteDirectoryChooseInFileManager => 'Выбрать в системном файловом менеджере';
+
+  @override
   String get remoteDirectoryChoose => 'Выбрать';
 
   @override

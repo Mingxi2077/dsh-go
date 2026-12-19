@@ -46655,6 +46655,12 @@ abstract class L10n {
   /// **'选择文件夹'**
   String get remoteDirectoryPickerTitle;
 
+  /// No description provided for @remoteDirectoryChooseInFileManager.
+  ///
+  /// In zh, this message translates to:
+  /// **'从系统文件管理器选择'**
+  String get remoteDirectoryChooseInFileManager;
+
   /// No description provided for @remoteDirectoryChoose.
   ///
   /// In zh, this message translates to:

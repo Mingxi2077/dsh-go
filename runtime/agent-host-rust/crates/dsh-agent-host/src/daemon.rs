@@ -226,19 +226,17 @@ mod tests {
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, RegOverridePredefKey};
     use winreg::RegKey;
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    struct Sandbox(RegKey, String);
+    struct Sandbox(RegKey);
     impl Sandbox {
-        fn new() -> Self {
-            let key = format!(r"Software\dsh-host-test-{}", std::process::id());
-            let user = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-            let (test, created) = user.create_subkey(&key).unwrap();
-            assert_eq!(created, winreg::enums::REG_CREATED_NEW_KEY);
+        fn new(dir: &Path) -> Self {
+            // Keep even the test root out of the real user hive.
+            let test = RegKey::load_app_key(dir.join("run.dat"), true).unwrap();
             unsafe {
                 RegOverridePredefKey(HKEY_CURRENT_USER, Some(HKEY(test.raw_handle())))
                     .ok()
                     .unwrap();
             }
-            Self(test, key)
+            Self(test)
         }
     }
     impl Drop for Sandbox {
@@ -246,16 +244,6 @@ mod tests {
             unsafe {
                 RegOverridePredefKey(HKEY_CURRENT_USER, None).ok().unwrap();
             }
-            let user = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-            for key in Path::new(RUN)
-                .ancestors()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                if self.0.open_subkey(key).is_ok() {
-                    self.0.delete_subkey(key).unwrap();
-                }
-            }
-            user.delete_subkey(&self.1).unwrap();
         }
     }
     #[tokio::test]
@@ -300,7 +288,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        let registry = Sandbox::new();
+        let registry = Sandbox::new(dir.path());
         let on = post(json!({"action":"autostart","on":true})).await;
         assert_eq!(on["autostart"]["on"], true);
         let cmd: String = registry
@@ -318,8 +306,11 @@ mod tests {
                 dir.path().join("DSH Go.exe").display()
             )
         );
+        post(json!({"action":"autostart","on":false})).await;
         let moved = dir.path().join("moved UI.exe");
-        let stale = dir.path().join("previous host.exe");
+        let stale = env::current_exe()
+            .unwrap()
+            .with_file_name("previous host.exe");
         dsh_os::autostart::set_host(&stale, dir.path(), &moved, true).expect("fixture login item");
         assert_eq!(
             control.status(false).expect("query")["autostart"]["on"],
@@ -336,6 +327,39 @@ mod tests {
         );
         control.register_ui(&moved).expect("disabled stays off");
         assert!(!dsh_os::autostart::enabled().expect("query"));
+        let binary = dir.path().join(r"data\host\dsh-agent-host.exe");
+        let ui = dir.path().join("dsh_go.exe");
+        let run = registry
+            .0
+            .open_subkey_with_flags(RUN, winreg::enums::KEY_ALL_ACCESS)
+            .unwrap();
+        let old = format!(r#""{}" --minimized"#, ui.display());
+        let foreign = dir.path().join(r"other\data\host\dsh-agent-host.exe");
+        let other_data = dir.path().join("other-data");
+        run.set_value("DSHGo", &old).unwrap();
+        for (exe, data) in [(&foreign, dir.path()), (&binary, other_data.as_path())] {
+            dsh_os::autostart::set_host(exe, data, &ui, true).unwrap();
+            let conflict = control.autostart(true).unwrap_err();
+            assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+            assert!(conflict.to_string().contains("dsh-go-agents"));
+            dsh_os::autostart::refresh_host(&binary, dir.path(), &ui).unwrap();
+            assert!(dsh_os::autostart::host_enabled(exe, data, &ui).unwrap());
+            assert_eq!(run.get_value::<String, _>("DSHGo").unwrap(), old);
+            dsh_os::autostart::set_host(exe, data, &ui, false).unwrap();
+        }
+        for _ in 0..2 {
+            run.set_value("DSHGo", &old).unwrap();
+            dsh_os::autostart::refresh_host(&binary, dir.path(), &ui).unwrap();
+            assert!(dsh_os::autostart::host_enabled(&binary, dir.path(), &ui).unwrap());
+            assert_eq!(
+                run.get_value::<String, _>("DSHGo").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        dsh_os::autostart::set_host(&binary, dir.path(), &ui, false).unwrap();
+        dsh_os::autostart::refresh_host(&binary, dir.path(), &ui).unwrap();
+        assert!(!dsh_os::autostart::enabled().unwrap());
+        drop(run);
         drop(registry);
         let pending = post(json!({"action":"restart-idle"})).await;
         assert_eq!(pending["activeSessions"], 1);
@@ -430,6 +454,19 @@ mod tray_tests {
             post(register.clone()).await.get("pendingTrayAction"),
             Some(&Value::Null)
         );
+        let status = post(json!({"action":"ui-exiting","pid":12345})).await;
+        assert_eq!(status["trayOwned"], true);
+        assert_eq!(status["pid"], std::process::id());
+        assert!(!host.can_wake_ui(12345));
+        assert!(host.can_wake_ui(67890));
+        post(json!({"action":"register-ui","exe":exe,"pid":12345})).await;
+        assert!(!host.can_wake_ui(12345));
+        post(json!({"action":"register-ui","exe":exe,"pid":67890})).await;
+        assert!(host.can_wake_ui(12345));
+        post(json!({"action":"ui-exiting"})).await;
+        post(json!({"action":"ui-exiting","pid":67890})).await;
+        post(register.clone()).await;
+        assert!(host.can_wake_ui(67890));
         post(json!({"action":"tray-menu","trayMenu":{"renderMode":"Hardware","quit":"Exit"}}))
             .await;
         assert_eq!(host.tray_menu()["open"], "Open");
@@ -457,7 +494,9 @@ mod tray_tests {
             "toggle-render"
         );
         assert_eq!(post(take).await, json!({"action":null}));
-        host.shutdown();
+        host.explicit_stop()?;
+        assert!(root.path().join("stopped.json").is_file());
+        assert!(!host.restarting());
         server.await??;
         Ok(())
     }

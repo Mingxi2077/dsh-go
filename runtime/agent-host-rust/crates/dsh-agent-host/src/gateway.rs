@@ -153,6 +153,7 @@ fn serve(stream: WireStream, device: GatewayDeviceId, host: &HostHttpService, hi
             "dsh" => {
                 let mut stream = stream;
                 let result: Result<()> = async {
+                    let _tunnel = host.dsh_tunnel()?;
                     let port = tokio::select! {
                         biased;
                         _ = stream.cancelled() => return Ok(()),
@@ -242,6 +243,26 @@ impl Gateway for Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dsh_tunnel_keeps_host_busy_until_copy_is_cancelled() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let host =
+            HostHttpService::new(dsh_agents::Hub::simulation(root.path())?, "fixture".into())?;
+        let guard = host.dsh_tunnel()?;
+        let (mut incoming, _peer) = tokio::io::duplex(16);
+        let (mut web, _server) = tokio::io::duplex(16);
+        let task = tokio::spawn(async move {
+            let _tunnel = guard;
+            tokio::io::copy_bidirectional(&mut incoming, &mut web).await
+        });
+        tokio::task::yield_now().await;
+        assert!(host.hub.busy());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!host.hub.busy());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pairing_follows_interfaces_and_recheck_clears_missing() -> Result<()> {
         let root = tempfile::tempdir()?;

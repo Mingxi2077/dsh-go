@@ -1085,13 +1085,44 @@ pub(crate) fn response_with_history(
 /// Framing is byte based: an HTTP chunk may end in the middle of a UTF-8 character or CRLF.
 #[derive(Default)]
 pub struct SseParser {
+    bom_checked: bool,
+    skip_lf: bool,
     pending: Vec<u8>,
     event: String,
-    data: Vec<String>,
+    data: Option<String>,
 }
 impl SseParser {
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<(String, String)>, ChannelError> {
+    // Both passthrough redaction and translation consume LF/CRLF lines. A CR
+    // dispatches immediately, even if its optional LF arrives in a later read.
+    fn append(&mut self, mut bytes: &[u8]) -> usize {
+        let old = self.pending.len();
+        if bytes.is_empty() {
+            return old;
+        }
+        if self.skip_lf {
+            bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+        }
+        self.skip_lf = bytes.ends_with(b"\r");
+        while let Some(i) = bytes.iter().position(|&b| b == b'\r') {
+            self.pending.extend_from_slice(&bytes[..=i]);
+            self.pending.push(b'\n');
+            bytes = &bytes[i + 1..];
+            bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+        }
         self.pending.extend_from_slice(bytes);
+        if !self.bom_checked {
+            const BOM: &[u8] = b"\xef\xbb\xbf";
+            if self.pending.starts_with(BOM) {
+                self.pending.drain(..BOM.len());
+                self.bom_checked = true;
+                return 0;
+            }
+            self.bom_checked = !BOM.starts_with(&self.pending);
+        }
+        old
+    }
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<(String, String)>, ChannelError> {
+        self.append(bytes);
         let mut frames = vec![];
         let mut start = 0;
         while let Some(n) = self.pending[start..].iter().position(|c| *c == b'\n') {
@@ -1100,15 +1131,20 @@ impl SseParser {
                 .trim_end_matches('\r');
             start += n + 1;
             if line.is_empty() {
-                if !self.data.is_empty() {
-                    frames.push((std::mem::take(&mut self.event), self.data.join("\n")));
-                    self.data.clear()
+                if let Some(data) = self.data.take() {
+                    frames.push((std::mem::take(&mut self.event), data));
                 }
                 self.event.clear()
             } else if let Some((field, value)) = line.split_once(':') {
                 let value = value.strip_prefix(' ').unwrap_or(value);
                 match field {
-                    "data" => self.data.push(value.into()),
+                    "data" => match &mut self.data {
+                        Some(data) => {
+                            data.push('\n');
+                            data.push_str(value);
+                        }
+                        None => self.data = Some(value.into()),
+                    },
                     "event" => self.event = value.into(),
                     _ => (),
                 }
@@ -1183,13 +1219,16 @@ impl StreamTranslator {
     }
     pub fn push(&mut self, bytes: &[u8]) -> Result<String, ChannelError> {
         if self.from == self.to {
-            // Leave comments, id/retry fields and original framing intact. Redact only complete lines.
-            self.parser.pending.extend_from_slice(bytes);
+            // A data field can be just one line of a multi-line JSON event.
+            let old = self.parser.append(bytes);
             let pending = &mut self.parser.pending;
-            let end = pending
-                .iter()
-                .rposition(|b| *b == b'\n')
-                .map_or(0, |i| i + 1);
+            let Some(end) = (old..pending.len()).rev().find_map(|i| {
+                (pending[i] == b'\n'
+                    && (pending[..i].ends_with(b"\n") || pending[..i].ends_with(b"\n\r")))
+                .then_some(i + 1)
+            }) else {
+                return Ok(String::new());
+            };
             if !self.started {
                 let lines = std::str::from_utf8(&pending[..end]).map_err(bad)?;
                 let Some(data) = lines.lines().find_map(|line| {
@@ -1208,14 +1247,14 @@ impl StreamTranslator {
             }
             return String::from_utf8(pending.drain(..end).collect()).map_err(bad);
         }
-        let mut out = String::new();
+        let mut out = Vec::new();
         for (kind, payload) in self.parser.push(bytes)? {
             if self.done {
                 break;
             }
             if payload.trim() == "[DONE]" {
                 if self.started {
-                    out += &self.terminal();
+                    out.extend_from_slice(self.terminal().as_bytes());
                 } else {
                     self.done = true;
                 }
@@ -1226,9 +1265,9 @@ impl StreamTranslator {
             if !kind.is_empty() && v.is_object() && v["type"].is_null() {
                 v["type"] = kind.into()
             }
-            out += &self.decode(&v)
+            self.decode(&v, &mut out)
         }
-        Ok(out)
+        String::from_utf8(out).map_err(bad)
     }
     pub fn finish(&mut self) -> Result<String, ChannelError> {
         if self.from == self.to {
@@ -1404,7 +1443,7 @@ impl StreamTranslator {
         }
         out + &event("content_block_stop", json!({"index":i}))
     }
-    fn anthropic_delta(&mut self, block: Block, t: &str) -> String {
+    fn open_anthropic(&mut self, block: Block) -> String {
         let mut out = String::new();
         if self.anthropic_block != Some(block) {
             out += &self.close_anthropic();
@@ -1422,9 +1461,13 @@ impl StreamTranslator {
                 json!({"index":self.anthropic_index,"content_block":content}),
             );
         }
+        out
+    }
+    fn anthropic_delta(&mut self, block: Block, t: &str) -> String {
+        let mut out = self.open_anthropic(block);
         if !t.is_empty() {
             let delta = match block {
-                Text => json!({"type":"text_delta","text":t}),
+                Text => unreachable!("text_delta writes directly"),
                 Thinking => json!({"type":"thinking_delta","thinking":t}),
                 Tool(_) => json!({"type":"input_json_delta","partial_json":t}),
             };
@@ -1440,7 +1483,7 @@ impl StreamTranslator {
             return String::new();
         }
         match block {
-            Text => self.output.text.push_str(t),
+            Text => unreachable!("text_delta writes directly"),
             Thinking => self.output.thinking.push_str(t),
             Tool(n) => self
                 .output
@@ -1466,41 +1509,23 @@ impl StreamTranslator {
             return out;
         }
         let i = self.indices[&block];
-        let frame = match self.to {
-            A => unreachable!("handled above"),
-            C => {
-                let d = match block {
-                    Text => json!({"content":t}),
-                    Thinking => json!({"reasoning_content":t}),
-                    Tool(n) => {
-                        json!({"tool_calls":[{"index":self.tool_index(n),"function":{"arguments":t}}]})
-                    }
-                };
-                self.chat(d, None)
-            }
-            R => {
-                let mut v = json!({"item_id":self.items[i]["id"],"output_index":i,"delta":t});
-                let kind = match block {
-                    Text => {
-                        v["content_index"] = 0.into();
-                        "response.output_text.delta"
-                    }
-                    Thinking => {
-                        v["summary_index"] = 0.into();
-                        "response.reasoning_summary_text.delta"
-                    }
-                    Tool(n) => {
-                        v["call_id"] = self.output.calls[&n].id.clone().into();
-                        "response.function_call_arguments.delta"
-                    }
-                };
-                self.response_event(kind, v)
-            }
-            G => match block {
-                Text => self.gem(json!({"text":t})),
-                Thinking => self.gem(thought_part(t, &self.output.signature)),
-                Tool(_) => String::new(),
-            },
+        let frame = match (self.to, block) {
+            (C, Thinking) => self.chat(json!({"reasoning_content":t}), None),
+            (C, Tool(n)) => self.chat(
+                json!({"tool_calls":[{"index":self.tool_index(n),"function":{"arguments":t}}]}),
+                None,
+            ),
+            (R, Thinking) => self.response_event(
+                "response.reasoning_summary_text.delta",
+                json!({"item_id":self.items[i]["id"],"output_index":i,"delta":t,"summary_index":0}),
+            ),
+            (R, Tool(n)) => self.response_event(
+                "response.function_call_arguments.delta",
+                json!({"item_id":self.items[i]["id"],"output_index":i,"delta":t,"call_id":self.output.calls[&n].id}),
+            ),
+            (G, Thinking) => self.gem(thought_part(t, &self.output.signature)),
+            (G, Tool(_)) => String::new(),
+            (A, _) | (_, Text) => unreachable!("handled separately"),
         };
         out += &frame;
         out
@@ -1621,10 +1646,68 @@ impl StreamTranslator {
             G => data(v),
         }
     }
-    fn decode(&mut self, v: &Value) -> String {
+    fn text_delta(&mut self, out: &mut Vec<u8>, text: &str) {
+        // Keep framing static, but let serde escape every dynamic field directly
+        // into the shared chunk (including model names and response IDs).
+        fn field(out: &mut Vec<u8>, prefix: &[u8], value: impl serde::Serialize) {
+            out.extend_from_slice(prefix);
+            serde_json::to_writer(out, &value).expect("JSON delta field");
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.output.text.push_str(text);
+        let start = if self.to == A {
+            self.open_anthropic(Text)
+        } else {
+            self.open(Text)
+        };
+        out.extend_from_slice(start.as_bytes());
+        out.reserve(text.len() + 192);
+        match self.to {
+            A => {
+                out.extend_from_slice(b"event: content_block_delta\n");
+                field(out, br#"data: {"index":"#, self.anthropic_index);
+                field(out, br#","delta":{"type":"text_delta","text":"#, text);
+                out.extend_from_slice(br#"},"type":"content_block_delta"}"#);
+            }
+            C => {
+                field(out, br#"data: {"id":"#, &self.key);
+                field(out, br#","created":"#, self.created);
+                field(
+                    out,
+                    br#","object":"chat.completion.chunk","model":"#,
+                    &self.model,
+                );
+                field(out, br#","choices":[{"index":0,"delta":{"content":"#, text);
+                out.extend_from_slice(br#"},"finish_reason":null}]}"#);
+            }
+            R => {
+                let i = self.indices[&Text];
+                out.extend_from_slice(b"event: response.output_text.delta\n");
+                field(out, br#"data: {"item_id":"#, &self.items[i]["id"]);
+                field(out, br#","output_index":"#, i);
+                field(out, br#","delta":"#, text);
+                field(out, br#","content_index":0,"sequence_number":"#, self.seq);
+                self.seq += 1;
+                out.extend_from_slice(br#","type":"response.output_text.delta"}"#);
+            }
+            G => {
+                field(out, br#"data: {"modelVersion":"#, &self.model);
+                field(
+                    out,
+                    br#","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"#,
+                    text,
+                );
+                out.extend_from_slice(b"}]}}]}");
+            }
+        }
+        out.extend_from_slice(b"\n\n");
+    }
+    fn decode(&mut self, v: &Value, out: &mut Vec<u8>) {
         let kind = s(v, "type");
         if kind == "ping" {
-            return String::new();
+            return;
         }
         if kind == "error" || kind == "response.failed" || !v["error"].is_null() {
             let e = if kind == "response.failed" {
@@ -1632,19 +1715,21 @@ impl StreamTranslator {
             } else {
                 v.get("error").unwrap_or(v)
             };
-            return self.fail(
+            let error = self.fail(
                 first(e, &["type", "code", "status"])
                     .as_str()
                     .unwrap_or("upstream_error"),
                 e["message"].as_str().unwrap_or("upstream stream error"),
             );
+            out.extend_from_slice(error.as_bytes());
+            return;
         }
         self.output
             .usage
             .merge(first(v, &["usage", "usageMetadata"]));
         self.output.usage.merge(&v["message"]["usage"]);
         self.output.usage.merge(&v["response"]["usage"]);
-        let mut out = self.start();
+        out.extend_from_slice(self.start().as_bytes());
         let n = first(v, &["index", "output_index"])
             .as_u64()
             .unwrap_or_default() as usize;
@@ -1653,14 +1738,17 @@ impl StreamTranslator {
             C => {
                 let c = &v["choices"][0];
                 let d = &c["delta"];
-                out += &self.delta(
-                    Thinking,
-                    &string(first(d, &["reasoning_content", "reasoning"])),
+                out.extend_from_slice(
+                    self.delta(
+                        Thinking,
+                        &string(first(d, &["reasoning_content", "reasoning"])),
+                    )
+                    .as_bytes(),
                 );
-                out += &self.delta(Text, s(d, "content"));
+                self.text_delta(out, s(d, "content"));
                 for (i, t) in arr(&d["tool_calls"]).iter().enumerate() {
                     let n = t["index"].as_u64().map_or(i, |x| x as usize);
-                    out += &self.call(n, Call::read(t, ""))
+                    out.extend_from_slice(self.call(n, Call::read(t, "")).as_bytes())
                 }
                 if let Some(reason) = c["finish_reason"].as_str() {
                     self.output.reason = reason.into()
@@ -1675,64 +1763,66 @@ impl StreamTranslator {
                             if t.arguments == "{}" {
                                 t.arguments.clear()
                             }
-                            out += &self.call(n, t)
+                            out.extend_from_slice(self.call(n, t).as_bytes())
                         }
                         "thinking" => {
                             self.output.signature = s(b, "signature").into();
-                            out += &self.delta(Thinking, s(b, "thinking"))
+                            out.extend_from_slice(self.delta(Thinking, s(b, "thinking")).as_bytes())
                         }
-                        _ => out += &self.delta(Text, s(b, "text")),
+                        _ => self.text_delta(out, s(b, "text")),
                     }
                 }
                 "content_block_delta" => match s(d, "type") {
-                    "thinking_delta" => out += &self.delta(Thinking, s(d, "thinking")),
+                    "thinking_delta" => {
+                        out.extend_from_slice(self.delta(Thinking, s(d, "thinking")).as_bytes())
+                    }
                     "signature_delta" => self.output.signature.push_str(s(d, "signature")),
                     "input_json_delta" if self.output.calls.contains_key(&n) => {
-                        out += &self.delta(Tool(n), s(d, "partial_json"))
+                        out.extend_from_slice(self.delta(Tool(n), s(d, "partial_json")).as_bytes())
                     }
-                    _ => out += &self.delta(Text, s(d, "text")),
+                    _ => self.text_delta(out, s(d, "text")),
                 },
                 "message_delta" => self.output.reason = s(d, "stop_reason").into(),
-                "message_stop" => out += &self.terminal(),
+                "message_stop" => out.extend_from_slice(self.terminal().as_bytes()),
                 _ => (),
             },
             R => match kind {
                 "response.output_text.delta" | "response.refusal.delta" => {
-                    out += &self.delta(Text, s(v, "delta"))
+                    self.text_delta(out, s(v, "delta"))
                 }
                 "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                    out += &self.delta(Thinking, s(v, "delta"))
+                    out.extend_from_slice(self.delta(Thinking, s(v, "delta")).as_bytes())
                 }
                 "response.output_item.added" if v["item"]["type"] == "function_call" => {
-                    out += &self.call(n, Call::read(&v["item"], ""))
+                    out.extend_from_slice(self.call(n, Call::read(&v["item"], "")).as_bytes())
                 }
                 "response.function_call_arguments.delta"
                 | "response.function_call_arguments.done"
                     if self.output.calls.contains_key(&n) =>
                 {
                     if kind.ends_with("delta") {
-                        out += &self.delta(Tool(n), s(v, "delta"))
+                        out.extend_from_slice(self.delta(Tool(n), s(v, "delta")).as_bytes())
                     } else if self.output.calls[&n].arguments.is_empty() {
-                        out += &self.delta(Tool(n), s(v, "arguments"))
+                        out.extend_from_slice(self.delta(Tool(n), s(v, "arguments")).as_bytes())
                     }
                 }
                 "response.output_item.done"
                     if v["item"]["type"] == "function_call"
                         && !self.output.calls.contains_key(&n) =>
                 {
-                    out += &self.call(n, Call::read(&v["item"], ""))
+                    out.extend_from_slice(self.call(n, Call::read(&v["item"], "")).as_bytes())
                 }
                 "response.completed" | "response.incomplete" => {
                     let full = Output::read(R, &v["response"]);
                     if self.output.thinking.is_empty() {
-                        out += &self.delta(Thinking, &full.thinking)
+                        out.extend_from_slice(self.delta(Thinking, &full.thinking).as_bytes())
                     }
                     if self.output.text.is_empty() {
-                        out += &self.delta(Text, &full.text)
+                        self.text_delta(out, &full.text)
                     }
                     if self.output.calls.is_empty() {
                         for (i, t) in full.calls {
-                            out += &self.call(i, t)
+                            out.extend_from_slice(self.call(i, t).as_bytes())
                         }
                     }
                     self.output.reason = if kind == "response.incomplete" {
@@ -1740,7 +1830,7 @@ impl StreamTranslator {
                     } else {
                         full.reason
                     };
-                    out += &self.terminal()
+                    out.extend_from_slice(self.terminal().as_bytes())
                 }
                 _ => (),
             },
@@ -1749,17 +1839,16 @@ impl StreamTranslator {
                 if !o.signature.is_empty() {
                     self.output.signature = o.signature
                 }
-                out += &self.delta(Thinking, &o.thinking);
-                out += &self.delta(Text, &o.text);
+                out.extend_from_slice(self.delta(Thinking, &o.thinking).as_bytes());
+                self.text_delta(out, &o.text);
                 for t in o.calls.into_values() {
-                    out += &self.call(self.output.calls.len(), t)
+                    out.extend_from_slice(self.call(self.output.calls.len(), t).as_bytes())
                 }
                 if !o.reason.is_empty() {
                     self.output.reason = o.reason;
-                    out += &self.terminal()
+                    out.extend_from_slice(self.terminal().as_bytes())
                 }
             }
         }
-        out
     }
 }

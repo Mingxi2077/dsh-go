@@ -212,6 +212,11 @@ if(process.argv[2]==='install'){
 }
 if(process.argv[2]==='--version'){console.log('2.1.fixture');process.exit(0)}
 if(process.argv.slice(2).join(' ')!=='web --host 127.0.0.1 --port 0 --no-open') process.exit(2);
+const fs=require('node:fs');
+if (!fs.existsSync('release')) {
+ fs.writeFileSync('worker', String(process.pid));
+ while (!fs.existsSync('release')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+}
 const s=http.createServer((req,res)=>{
  if(req.url==='/bytes') return res.end('through-noise');
  if(new URL(req.url,'http://localhost').searchParams.get('token')==='fixture+ok')return res.writeHead(303,{'Set-Cookie':'dsh-auth-fixture=ok'}).end();
@@ -252,6 +257,44 @@ s.listen(0,'127.0.0.1',()=>console.log(`Ready http://localhost:${s.address().por
         .join(state["pairing"]["link"].as_str().unwrap())
         .await
         .unwrap();
+    // Keep cmd alive until the remote has cancelled; only the worker owns the listener.
+    fs::write(root.join("dsh.cmd"), r#"@echo off
+if not "%~1"=="web" goto direct
+if exist release goto direct
+start "" /b node "%~dp0fixture.cjs" %*
+node -e "while (!require('fs').existsSync('release')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10)"
+exit /b
+:direct
+node "%~dp0fixture.cjs" %*
+"#).unwrap();
+    let first = conn.wire.open("dsh").unwrap();
+    let wait = async |ready: &dyn Fn() -> bool| {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    };
+    let pid_file = root.join("dsh/web.pid");
+    wait(&|| {
+        fs::read_to_string(root.join("worker")).is_ok_and(|s| !s.is_empty()) && pid_file.exists()
+    })
+    .await
+    .expect("worker started");
+    let worker = fs::read_to_string(root.join("worker")).unwrap();
+    let launcher = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+    assert!(dsh_os::process_alive(launcher));
+    first.reset("cancelled during startup");
+    fs::write(root.join("release"), "").unwrap();
+    wait(&|| {
+        !dsh_os::process_alive(launcher)
+            && fs::read_to_string(&pid_file).ok().as_ref() == Some(&worker)
+    })
+    .await
+    .expect("launcher exited and worker published");
+    // Recovery must not require a second launch even with stale on-disk identity.
+    fs::write(&pid_file, launcher.to_string()).unwrap();
     for _ in 0..2 {
         let mut stream = conn.wire.open("dsh").unwrap();
         stream
@@ -268,6 +311,7 @@ s.listen(0,'127.0.0.1',()=>console.log(`Ready http://localhost:${s.address().por
         assert_eq!(web["installed"], true);
         assert_eq!(web["running"], true);
         assert_eq!(web["version"], "2.1.fixture");
+        assert_eq!(web["pid"], worker.parse::<u32>().unwrap());
         assert!(web["port"].is_number() && web["token"] == "fixture+ok");
         let status = request(&info, "dsh", Value::Null).await;
         assert_eq!(web["pid"], status["pid"]);

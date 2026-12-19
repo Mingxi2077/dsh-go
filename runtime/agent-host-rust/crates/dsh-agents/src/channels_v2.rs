@@ -229,7 +229,12 @@ impl Channel {
     fn view(&self, targets: &[String]) -> Value {
         let mut v = self.fields.clone();
         v["models"] = json!(self.models);
-        v["keyTail"] = self.key[self.key.len().saturating_sub(4)..].into();
+        v["keyTail"] = match self.key.len() {
+            0 => "",
+            1..=4 => "••••",
+            n => &self.key[n - 4..],
+        }
+        .into();
         if self.key.is_empty() {
             v["hasKey"] = false.into()
         }
@@ -1227,6 +1232,7 @@ impl ChannelsV2 {
                         }
                         Ok((code, text)) => {
                             status = code.as_u16();
+                            let text = gw::redact(text, &src.key);
                             let parsed = serde_json::from_str::<Value>(&text).ok();
                             if code.is_success() {
                                 result["ok"] = true.into();
@@ -1250,7 +1256,7 @@ impl ChannelsV2 {
                             let msg = if msg.is_empty() {
                                 format!("HTTP {status}")
                             } else {
-                                gw::redact(msg.into(), &src.key).chars().take(300).collect()
+                                msg.chars().take(300).collect()
                             };
                             result["error"] = msg.into();
                             if !matches!(status, 401 | 403) {

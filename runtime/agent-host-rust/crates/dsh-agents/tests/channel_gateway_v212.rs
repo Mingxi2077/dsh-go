@@ -127,6 +127,29 @@ fn frames(p: &str) -> String {
     out
 }
 fn reply(path: &str, v: &Value) -> Response {
+    if path.starts_with("/escaped-error") {
+        return (StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"demo\u002dkey","detail":[{"demo-key":"demo\u002Dkey"}]},"ok":false}"#).into_response();
+    }
+    if path.starts_with("/echo-fixture") {
+        let content = format!("{KEY} {SPECIAL}");
+        let body = json!({"choices":[{"delta":{"content":content}}]});
+        if path.starts_with("/echo-fixture/error") {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error":{"message":content}})),
+            )
+                .into_response();
+        }
+        if v["stream"] == true {
+            return (
+                [("content-type", "text/event-stream")],
+                format!("data: {body}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response();
+        }
+        return axum::Json(body).into_response();
+    }
     if path.starts_with("/down") {
         return (StatusCode::BAD_GATEWAY, "down").into_response();
     }
@@ -984,4 +1007,147 @@ async fn active_channel_summary_survives_restart_and_deactivation()
         .await?;
     assert_eq!(summary(hub.execute(&list).await?), Value::Null);
     Ok(())
+}
+
+#[test]
+fn sse_data_preserves_empty_lines_crlf_and_split_utf8() {
+    use dsh_agents::gateway_translate::SseParser;
+    let mut parser = SseParser::default();
+    let input = concat!(
+        "event: one\r\ndata: 汉🙂\r\n\r\nevent: unused\n\n",
+        "data:\n\ndata:\ndata:  second\ndata:third\ndata:\n\n"
+    );
+    let frames = input
+        .bytes()
+        .flat_map(|b| parser.push(&[b]).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        frames,
+        [
+            ("one".into(), "汉🙂".into()),
+            ("".into(), "".into()),
+            ("".into(), "\n second\nthird\n".into())
+        ]
+    );
+}
+
+#[test]
+fn exact_text_delta_matrix() {
+    use dsh_agents::gateway_translate::{
+        Protocol::{self, *},
+        SseParser, StreamTranslator,
+    };
+    let text = "\"\\\r\n\t\u{0001}汉🙂";
+    let model = "m\"\\\n";
+    for from in Protocol::ALL {
+        let payload = match from {
+            Anthropic => {
+                json!({"index":0,"delta":{"type":"text_delta","text":text},"type":"content_block_delta"})
+            }
+            OpenAi => json!({"choices":[{"delta":{"content":text}}]}),
+            Responses => json!({"type":"response.output_text.delta","delta":text}),
+            Gemini => json!({"candidates":[{"content":{"parts":[{"text":text}]}}]}),
+        };
+        let input = format!("data: {payload}\n\n");
+        for to in Protocol::ALL {
+            let mut t = StreamTranslator::new(from, to, model);
+            let start = t.push(input.as_bytes()).unwrap();
+            let wire = t.push(input.repeat(2).as_bytes()).unwrap();
+            if from == to {
+                assert_eq!(start, input);
+                assert_eq!(wire, input.repeat(2));
+                continue;
+            }
+            let first: Vec<Value> = SseParser::default()
+                .push(start.as_bytes())
+                .unwrap()
+                .iter()
+                .map(|(_, s)| serde_json::from_str(s).unwrap())
+                .collect();
+            let mut expected = String::new();
+            for seq in 5..7 {
+                let body = match to {
+                    Anthropic => {
+                        json!({"index":0,"delta":{"type":"text_delta","text":text},"type":"content_block_delta"})
+                    }
+                    OpenAi => {
+                        json!({"id":first[0]["id"],"created":first[0]["created"],"object":"chat.completion.chunk","model":model,"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})
+                    }
+                    Responses => {
+                        json!({"item_id":first[2]["item"]["id"],"output_index":0,"delta":text,"content_index":0,"sequence_number":seq,"type":"response.output_text.delta"})
+                    }
+                    Gemini => {
+                        json!({"modelVersion":model,"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":text}]}}]})
+                    }
+                };
+                if let Some(kind) = body["type"].as_str() {
+                    expected += &format!("event: {kind}\n");
+                }
+                expected += &format!("data: {body}\n\n");
+            }
+            assert_eq!(wire, expected, "{from:?} -> {to:?}");
+        }
+    }
+}
+
+const SPECIAL: &str = "fixture-\"second\\key";
+
+#[tokio::test]
+async fn route_masks_primary_and_fallback_in_body_error_and_stream() {
+    let m = Mock::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = ChannelsV2::open(dir.path()).unwrap();
+    let mut backup = draft("backup", "openai", &m.url);
+    backup["key"] = SPECIAL.into();
+    let saved = c.save_channel(backup).unwrap();
+    let mut channel = None;
+    for (suffix, stream) in [("", false), ("", true), ("/error", false)] {
+        let mut primary = draft(
+            "primary",
+            "openai",
+            &format!("{}/echo-fixture{suffix}", m.url),
+        );
+        primary["fallbackIds"] = json!([saved["channel"]["id"]]);
+        if let Some(id) = channel {
+            primary["channelId"] = Value::String(id);
+        }
+        let (id, root, key) = activate(&mut c, primary);
+        channel = Some(id);
+        let response = post(&root, &key, "openai", stream).await;
+        assert_eq!(response.status(), if suffix.is_empty() { 200 } else { 400 });
+        let body = response.text().await.unwrap();
+        assert!(body.contains("[REDACTED] [REDACTED]"));
+        assert!(!body.contains(KEY) && !body.contains("second"));
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_protocol_error_scrubs_the_entire_raw_body() {
+    let m = Mock::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = ChannelsV2::open(dir.path()).unwrap();
+    let mut primary = draft("primary", "openai", &format!("{}/escaped-error", m.url));
+    primary["key"] = "demo-key".into();
+    let (_, root, key) = activate(&mut c, primary);
+    let response = post(&root, &key, "openai", false).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"[REDACTED]","detail":[{"[REDACTED]":"[REDACTED]"}]},"ok":false})
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_short_key_is_not_returned_as_its_own_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut channels = ChannelsV2::open(dir.path()).unwrap();
+    for key in ["x", "abc", "true"] {
+        let mut channel = draft(key, "openai", "https://example.invalid");
+        channel["key"] = key.into();
+        let saved = channels.save_channel(channel).unwrap();
+        assert_ne!(saved["channel"]["keyTail"], key);
+    }
+    channels.shutdown().await;
 }

@@ -49,7 +49,7 @@ impl Tray {
                         Frontend::Desktop { open, .. } => open(&control.root),
                         Frontend::Flutter(path) => {
                             queue_action(&host, event);
-                            open_flutter(&path.read().expect("path lock poisoned"))
+                            open_flutter(&host, &path.read().expect("path lock poisoned"))
                         }
                     },
                     Ok(TrayEvent::ToggleAutostart) => control
@@ -92,7 +92,7 @@ impl Tray {
             .map_err(|_| io::Error::other("tray thread panicked"))?
     }
 }
-fn open_flutter(exe: &Path) -> Result<()> {
+fn open_flutter(host: &HostHttpService, exe: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use windows::{
         Win32::{Foundation::CloseHandle, System::Threading::*, UI::WindowsAndMessaging::*},
@@ -105,6 +105,9 @@ fn open_flutter(exe: &Path) -> Result<()> {
             after = Some(hwnd);
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if !host.can_wake_ui(pid) {
+                continue;
+            }
             let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                 continue;
             };
@@ -134,8 +137,63 @@ fn open_flutter(exe: &Path) -> Result<()> {
             }
         }
     }
-    std::process::Command::new(exe)
+    flutter_command(&exe, host.exiting_ui_pid(), dsh_os::process_alive)
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()?;
     Ok(())
+}
+
+fn flutter_command(
+    exe: &Path,
+    exiting: Option<u32>,
+    alive: impl FnOnce(u32) -> bool,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    if let Some(pid) = exiting
+        && alive(pid)
+    {
+        command.arg("--wait-pid").arg(pid.to_string());
+    }
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flutter_waits_only_for_a_live_exiting_pid() {
+        let exe = Path::new("test UI/dsh_go.exe");
+        let args = |pid, live| {
+            let cmd = flutter_command(exe, pid, |p| live && p == 12345);
+            assert_eq!(cmd.get_program(), exe);
+            cmd.get_args().map(|arg| arg.to_owned()).collect::<Vec<_>>()
+        };
+        assert!(args(None, true).is_empty());
+        assert!(args(Some(12345), false).is_empty());
+        assert_eq!(args(Some(12345), true), ["--wait-pid", "12345"]);
+    }
+    #[test]
+    fn flutter_command_waits_for_fixture_process_until_exit() -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        let exe = Path::new("dsh_go.exe");
+        let mut child = Command::new("node")
+            .args(["-e", "process.stdin.resume()"])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let pid = child.id();
+        let launch = || flutter_command(exe, Some(pid), dsh_os::process_alive);
+        let waiting = launch();
+        let status = child.wait()?;
+        assert!(status.success());
+        assert_eq!(
+            waiting.get_args().collect::<Vec<_>>(),
+            ["--wait-pid", &pid.to_string()]
+        );
+        assert_eq!(launch().get_args().len(), 0);
+        Ok(())
+    }
 }

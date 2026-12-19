@@ -1,6 +1,6 @@
 use dsh_protocol::{
     gateway::GatewayManager,
-    hive::{Event, HiveLink, HiveNode},
+    hive::{Event, HiveBatch, HiveLink, HiveNode},
     room_log::{Room, RoomLog},
     wire::WireStream,
 };
@@ -25,7 +25,7 @@ impl Drop for Node {
         let _ = self.0.wait();
     }
 }
-async fn sync(stream: WireStream) -> Value {
+async fn sync(stream: WireStream, batched: bool) -> Value {
     let mut n = HiveNode::new(HiveNodeId("rust".into()));
     let mut room = Room::new(HiveHostId("rust".into()));
     for r in [
@@ -40,8 +40,22 @@ async fn sync(stream: WireStream) -> Value {
     n.subscribe("js/t/room", Default::default());
     n.link(&link.peer);
     let mut sent = false;
+    let mut batch = HiveBatch::default();
     loop {
-        for event in n.drain() {
+        let events = if batched {
+            let events = n.drain_jsonl(&mut batch);
+            for frame in
+                serde_json::Deserializer::from_slice(batch.bytes(&link.peer)).into_iter::<Value>()
+            {
+                let f = frame.unwrap();
+                sent |= f[0] == "data" && f[2].as_array().is_some_and(|a| a.len() == 2);
+            }
+            link.write_batch(&batch).await.unwrap();
+            events
+        } else {
+            n.drain()
+        };
+        for event in events {
             match event {
                 Event::Frame(peer, f) => {
                     assert_eq!(peer, link.peer);
@@ -151,7 +165,7 @@ async fn run(dial: bool, source: &str) {
     } else {
         conn.wire.accept().await.unwrap()
     };
-    let view = sync(hive).await;
+    let view = sync(hive, source != "baseline").await;
     while let Some(result) = jobs.join_next().await {
         result.unwrap()
     }

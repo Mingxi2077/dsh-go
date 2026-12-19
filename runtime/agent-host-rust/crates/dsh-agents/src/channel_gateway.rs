@@ -198,13 +198,10 @@ fn models(p: Protocol, ids: &[String], owner: &str) -> Value {
         json!({"object":"list","data":ids.iter().map(|n|json!({"id":n,"object":"model","created":0,"owned_by":owner})).collect::<Vec<_>>()})
     }
 }
-pub(crate) fn redact(mut text: String, key: &str) -> String {
-    if key.len() >= 4 {
-        text = text.replace(key, "[REDACTED]");
-        let quoted = json!(key).to_string();
-        text = text.replace(&quoted[1..quoted.len() - 1], "[REDACTED]")
-    }
-    text
+mod redactions;
+use redactions::Redactions;
+pub(crate) fn redact(text: String, key: &str) -> String {
+    Redactions::new([key]).clean(text)
 }
 fn choose(p: Protocol, c: &Channel) -> Option<(Protocol, &str)> {
     match p {
@@ -248,14 +245,6 @@ pub(crate) struct Route {
     pub backend: String,
     pub channels: Vec<Channel>,
 }
-impl Route {
-    fn clean(&self, mut text: String, token: &str) -> String {
-        for c in &self.channels {
-            text = redact(text, &c.key)
-        }
-        redact(text, token)
-    }
-}
 #[derive(Default)]
 struct Metrics {
     requests: u64,
@@ -272,6 +261,7 @@ struct Metrics {
 struct Active {
     route: Route,
     token: String,
+    redactions: Redactions,
     history: History,
     metrics: Mutex<Metrics>,
 }
@@ -279,14 +269,17 @@ impl Active {
     fn stats(&self) -> std::sync::MutexGuard<'_, Metrics> {
         self.metrics.lock().expect("route metrics")
     }
-    fn view(&self) -> Value {
+    fn view(&self) -> Option<Value> {
         let m = self.stats();
+        if m.requests == 0 {
+            return None;
+        }
         let ch = &self.route.channels[m.channel];
-        json!({
+        Some(json!({
             "backend":self.route.backend, "channelId":ch.id(), "channelName":ch.fields["name"],
             "requests":m.requests, "failovers":m.failovers, "lastError":m.last_error,
             "lastLatencyMs":m.latency, "translated":m.translated, "upstreamProtocol":m.protocol
-        })
+        }))
     }
     fn candidates(&self) -> Vec<usize> {
         let mut m = self.stats();
@@ -423,6 +416,13 @@ impl ChannelGateway {
             next.insert(
                 slug,
                 Arc::new(Active {
+                    redactions: Redactions::new(
+                        route
+                            .channels
+                            .iter()
+                            .map(|c| c.key.as_str())
+                            .chain([token.as_str()]),
+                    ),
                     route,
                     token,
                     history,
@@ -449,17 +449,20 @@ impl ChannelGateway {
         })
     }
     pub fn status(&self) -> Value {
-        let mut routes: Vec<_> = self
+        // Do not nest the routing lock with metrics locks or JSON construction.
+        let active: Vec<_> = self
             .shared
             .routes
             .lock()
             .expect("routes")
             .values()
-            .filter(|r| r.stats().requests != 0)
-            .map(|r| r.view())
+            .cloned()
             .collect();
+        let mut routes: Vec<_> = active.into_iter().filter_map(|r| r.view()).collect();
         routes.sort_by(|a, b| s(a, "backend").cmp(s(b, "backend")));
-        json!({"running":self.server.is_some(),"host":"127.0.0.1","port":self.server.as_ref().map_or(0,|s|s.port),"routes":routes})
+        let mut status = json!({"running":self.server.is_some(),"host":"127.0.0.1","port":self.server.as_ref().map_or(0,|s|s.port)});
+        status["routes"] = Value::Array(routes);
+        status
     }
     pub async fn shutdown(&mut self) {
         if let Some(server) = self.server.take() {
@@ -796,7 +799,6 @@ impl Attempt<'_> {
                     continue;
                 }
             }
-            let text = self.active.route.clean(text, &self.active.token);
             let raw = serde_json::from_str::<Value>(&text).ok();
             let e = raw
                 .as_ref()
@@ -807,7 +809,10 @@ impl Attempt<'_> {
                 .find_map(|k| e[*k].as_str())
                 .unwrap_or("upstream_error")
                 .into();
-            let msg = e["message"].as_str().unwrap_or(&text).to_owned();
+            let msg = e["message"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.active.redactions.clean(text));
             return Err(Failure {
                 status,
                 msg,
@@ -841,10 +846,7 @@ impl Attempt<'_> {
             }
             return Ok(reply);
         }
-        let text = self
-            .active
-            .route
-            .clean(res.text().await?, &self.active.token);
+        let text = self.active.redactions.clean(res.text().await?);
         if passthrough {
             headers
                 .entry("content-type")
@@ -935,10 +937,10 @@ impl Attempt<'_> {
                     active.history.remember(&expanded, &reply);
                 }
                 if let Some(msg) = &translator.error {
-                    active.stats().last_error = Some(active.route.clean(msg.clone(), &active.token));
+                    active.stats().last_error = Some(active.redactions.text(msg.clone()));
                 }
                 if !output.is_empty() {
-                    yield Ok::<_,std::io::Error>(active.route.clean(output, &active.token));
+                    yield Ok::<_,std::io::Error>(active.redactions.sse(output));
                 }
                 if translator.is_done() { break; }
                 let chunk = tokio::select! {
@@ -1065,7 +1067,7 @@ async fn forward(
             }
             Err(e) => {
                 let status = e.status.as_u16();
-                let msg = active.route.clean(e.msg, &active.token);
+                let msg = active.redactions.text(e.msg);
                 let retry = if status == 400
                     && let Some(raw) = &e.raw
                 {
@@ -1084,10 +1086,11 @@ async fn forward(
                 if q.kind == Kind::Count && matches!(status, 404 | 405 | 501) {
                     return Ok(estimate());
                 }
-                last = Some(if !translated && let Some(v) = e.raw {
+                last = Some(if !translated && let Some(mut v) = e.raw {
+                    active.redactions.scrub(&mut v);
                     (e.status, Json(v)).into_response()
                 } else {
-                    error(q.p, e.status, &e.code, &msg)
+                    error(q.p, e.status, &active.redactions.text(e.code), &msg)
                 });
                 break;
             }
@@ -1105,4 +1108,115 @@ async fn forward(
             "no compatible upstream endpoint",
         )
     }))
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    #[test]
+    fn json_masks_decoded_strings_not_literals() {
+        let patterns = Redactions::new([
+            "demo-key",
+            "demo/path",
+            "abc",
+            "true",
+            "false",
+            "null",
+            "17",
+        ]);
+        let body = r#"{"ok":true,"demo\u002dkey":["demo\/path", "abc", "true false null 17",false,null,17]}"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(&patterns.clean(body.into())).unwrap(),
+            json!({"ok":true,"[REDACTED]":["[REDACTED]","[REDACTED]","[REDACTED] [REDACTED] [REDACTED] [REDACTED]",false,null,17]})
+        );
+        assert_eq!(redact("abc".into(), "abc"), "[REDACTED]");
+        for (key, value) in [
+            ("demo-key", r#""demo\u002dkey""#),
+            ("demo/path", r#""demo\/path""#),
+        ] {
+            assert_eq!(redact(value.into(), key), r#""[REDACTED]""#);
+        }
+    }
+    #[test]
+    fn passthrough_waits_for_complete_sse_events() {
+        let mut t = StreamTranslator::new(C, C, "model");
+        let partial = b"id: 1\r\ndata: {\"ok\":true,\r\ndata: \"text\":\"demo\\u00";
+        assert!(t.push(partial).unwrap().is_empty());
+        let events = t
+            .push(b"2dkey\"}\r\n\r\ndata: \"demo\\/path\"\n\ndata: [DONE]\n\n")
+            .unwrap();
+        let patterns = Redactions::new(["demo-key", "demo/path", "true"]);
+        let clean = patterns.sse(events);
+        assert!(clean.starts_with("id: 1\r\n"));
+        let frames = wire::SseParser::default().push(clean.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&frames[0].1).unwrap(),
+            json!({"ok":true,"text":"[REDACTED]"})
+        );
+        assert_eq!(frames[1].1, r#""[REDACTED]""#);
+        assert_eq!(frames[2].1, "[DONE]");
+    }
+    #[test]
+    fn sse_bom_and_line_endings_are_scrubbed_per_complete_event() {
+        let patterns = Redactions::new(["demo-key", "demo/path"]);
+        for (prefix, eol) in [("\u{feff}", "\n"), ("", "\r"), ("\u{feff}", "\r\n")] {
+            let input = format!(
+                r#"{prefix}data: {{"a":"demo\u002dkey",{eol}data: "b":"demo\/path"}}{eol}{eol}data: [DONE]{eol}{eol}"#
+            );
+            let mut t = StreamTranslator::new(C, C, "model");
+            let mut parser = wire::SseParser::default();
+            let mut clean = String::new();
+            let mut frames = vec![];
+            for b in input.bytes() {
+                frames.extend(parser.push(&[b]).unwrap());
+                clean += &patterns.sse(t.push(&[b]).unwrap());
+            }
+            assert!(t.finish().unwrap().is_empty());
+            assert!(clean.starts_with("data: "));
+            if eol == "\r\n" {
+                assert!(clean.ends_with("\r\n\r\ndata: [DONE]\r\n\r\n"));
+            }
+            assert_eq!(frames.len(), 2);
+            assert_eq!(
+                serde_json::from_str::<Value>(&frames[0].1).unwrap(),
+                json!({"a":"demo-key","b":"demo/path"})
+            );
+            let output = wire::SseParser::default().push(clean.as_bytes()).unwrap();
+            assert_eq!(output.len(), 2);
+            assert_eq!(
+                serde_json::from_str::<Value>(&output[0].1).unwrap(),
+                json!({"a":"[REDACTED]","b":"[REDACTED]"})
+            );
+            assert_eq!(output[1].1, "[DONE]");
+        }
+    }
+    #[test]
+    fn escaped_secret_is_not_partially_replaced_by_its_raw_form() {
+        for key in ["fixture\\", "\"fixture", "fixture\"\\end"] {
+            let body = json!({"message":key}).to_string();
+            assert_eq!(redact(body, key), r#"{"message":"[REDACTED]"}"#);
+        }
+    }
+    #[test]
+    fn route_patterns_cover_raw_and_json_and_reuse_unmatched_input() {
+        let special = "fixt\"ure\\a\n";
+        let patterns = Redactions::new(["plain-key", special, "plain-key", "abc", "fixture-token"]);
+        let body = String::from(r#"{ "ok" : true }"#);
+        let ptr = body.as_ptr();
+        let clean = patterns.clean(body);
+        assert_eq!(clean.as_ptr(), ptr);
+        let clear = String::from("data: ordinary 汉字 xyz\n\n");
+        let ptr = clear.as_ptr();
+        let clean = patterns.sse(clear);
+        assert_eq!(clean.as_ptr(), ptr);
+        assert_eq!(clean, "data: ordinary 汉字 xyz\n\n");
+        let input = format!(
+            "plain-key {special} {} fixture-token plain-key",
+            json!(special)
+        );
+        assert_eq!(
+            patterns.clean(input),
+            "[REDACTED] [REDACTED] \"[REDACTED]\" [REDACTED] [REDACTED]"
+        );
+    }
 }

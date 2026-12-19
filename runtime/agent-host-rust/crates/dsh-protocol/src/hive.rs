@@ -8,14 +8,92 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
+    sync::Arc,
     time::Instant,
 };
 
 const CHUNK: usize = 16 * 1024;
 const MESSAGES: usize = 64 * 1024;
-pub type Journal = Vec<Vec<Value>>;
+pub type Journal = Vec<Vec<JournalRow>>;
+
+// Keep the original row for replay (including unknown fields), and share new
+// entries with the feed or the paired delivery record until persistence.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "Value")]
+pub struct JournalRow(Row);
+#[derive(Clone, Debug)]
+enum Row {
+    Stored(Value),
+    Append {
+        feed: String,
+        epoch: String,
+        entry: Arc<Value>,
+    },
+    Received {
+        from: String,
+        epoch: Option<String>,
+        entry: Arc<Value>,
+    },
+    Act {
+        from: String,
+        entry: Arc<Value>,
+    },
+}
+impl From<Value> for JournalRow {
+    fn from(value: Value) -> Self {
+        Self(Row::Stored(value))
+    }
+}
+impl Serialize for JournalRow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let map = match &self.0 {
+            Row::Stored(value) => return value.serialize(serializer),
+            Row::Append { feed, epoch, entry } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("feed", feed)?;
+                map.serialize_entry("epoch", epoch)?;
+                map.serialize_entry("body", &entry[1])?;
+                map.serialize_entry("notes", &entry[2])?;
+                map
+            }
+            Row::Received { from, epoch, entry } => {
+                let mut map = serializer.serialize_map(Some(5))?;
+                map.serialize_entry("from", from)?;
+                map.serialize_entry("epoch", epoch)?;
+                map.serialize_entry("pos", &entry[0])?;
+                map.serialize_entry("body", &entry[1])?;
+                map.serialize_entry("notes", &entry[2])?;
+                map
+            }
+            Row::Act { from, entry } => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("act", from)?;
+                map.serialize_entry("pos", &entry[0])?;
+                map.serialize_entry("notes", &entry[2])?;
+                map.serialize_entry("effect", &entry[1])?;
+                map
+            }
+        };
+        map.end()
+    }
+}
 pub fn size_of(entry: &Value) -> usize {
-    utf16_code_units_len(&entry.to_string())
+    json_units(&serde_json::to_string(entry).expect("JSON entry"))
+}
+fn json_units(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        utf16_code_units_len(s)
+    }
+}
+// Borrow one immutable encoding across all readers. Value is still needed by
+// the in-process event API (including its exact numeric representation).
+struct Entry {
+    value: Arc<Value>,
+    json: String,
+    units: usize,
 }
 pub fn allowed_feed(feed: &str) -> bool {
     feed.split_once('/').is_some_and(|(owner, name)| {
@@ -40,7 +118,7 @@ impl Cursor {
         if v.is_null() {
             return Ok(Self::default());
         }
-        let mut c: Self = serde_json::from_value(v.clone())?;
+        let mut c: Self = Self::deserialize(v)?;
         if v.get("done").is_none() {
             c.done = c.after
         }
@@ -52,7 +130,7 @@ pub struct Feed {
     pub head: u64,
     pub floor: u64,
     floor_mark: Value,
-    entries: BTreeMap<u64, (Value, usize)>,
+    entries: BTreeMap<u64, Entry>,
     keys: HashMap<Value, VecDeque<u64>>,
     max_entries: usize,
 }
@@ -80,7 +158,7 @@ impl Feed {
         self.entries
             .range(..=pos)
             .next_back()
-            .map_or(&self.floor_mark, |(_, (e, _))| &e[2]["b"])
+            .map_or(&self.floor_mark, |(_, e)| &e.value[2]["b"])
     }
     fn agrees(&self, c: &Cursor) -> bool {
         c.epoch.as_ref() == Some(&self.epoch)
@@ -98,8 +176,8 @@ impl Feed {
             .first_key_value()
             .is_some_and(|(p, _)| *p <= pos)
         {
-            let (_, (entry, _)) = self.entries.pop_first().expect("nonempty feed");
-            if let Some(key) = entry[2].get("k")
+            let (_, entry) = self.entries.pop_first().expect("nonempty feed");
+            if let Some(key) = entry.value[2].get("k")
                 && let Some(positions) = self.keys.get_mut(key)
             {
                 positions.pop_front();
@@ -110,7 +188,7 @@ impl Feed {
         }
         self.floor = self.floor.max(pos);
     }
-    fn accept(&mut self, entry: Value) {
+    fn accept(&mut self, entry: Arc<Value>) {
         let pos = entry[0].as_u64().expect("validated feed position");
         if pos <= self.head {
             return;
@@ -125,28 +203,50 @@ impl Feed {
         if let Some(key) = entry[2].get("k") {
             self.keys.entry(key.clone()).or_default().push_back(pos);
         }
-        let size = size_of(&entry);
-        self.entries.insert(pos, (entry, size));
+        let json = serde_json::to_string(entry.as_ref()).expect("JSON entry");
+        let units = json_units(&json);
+        self.entries.insert(
+            pos,
+            Entry {
+                value: entry,
+                json,
+                units,
+            },
+        );
         self.head = pos;
         if self.entries.len() > self.max_entries {
             self.trim(*self.entries.first_key_value().expect("overfull feed").0)
         }
     }
     pub fn append(&mut self, body: Value, notes: Value) -> u64 {
-        let mut entry = vec![json!(self.head + 1), body];
-        if !notes.is_null() {
-            entry.push(notes)
-        }
-        self.accept(Value::Array(entry));
+        self.append_entry(body, notes);
         self.head
     }
+    fn append_entry(&mut self, body: Value, notes: Value) -> Arc<Value> {
+        let pos = (self.head + 1).into();
+        let values = if notes.is_null() {
+            vec![pos, body]
+        } else {
+            vec![pos, body, notes]
+        };
+        let entry = Arc::new(Value::Array(values));
+        self.accept(entry.clone());
+        entry
+    }
     pub fn after(&self, pos: u64, max: usize) -> (Vec<Value>, usize) {
+        let (entries, units) = self.batch(pos, max);
+        (
+            entries.into_iter().map(|e| (*e.value).clone()).collect(),
+            units,
+        )
+    }
+    fn batch(&self, pos: u64, max: usize) -> (Vec<&Entry>, usize) {
         let mut out = vec![];
         let mut bytes = 0;
         if max > 0 && pos < self.head {
-            for (e, size) in self.entries.range(pos + 1..).map(|(_, v)| v) {
-                out.push(e.clone());
-                bytes += size;
+            for (_, entry) in self.entries.range(pos + 1..) {
+                out.push(entry);
+                bytes += entry.units;
                 if bytes >= max {
                     break;
                 }
@@ -185,7 +285,6 @@ struct Reader {
     flight: usize,
     inflight: VecDeque<(u64, usize, u64)>,
 }
-#[derive(Clone)]
 enum Mode {
     Read,
     Listen(String),
@@ -290,7 +389,15 @@ impl HiveNode {
     }
     fn recover(&mut self) -> io::Result<()> {
         let mut pending = IndexMap::new();
-        for row in self.journal.iter().flatten() {
+        for record in self.journal.iter().flatten() {
+            let materialized;
+            let row = match &record.0 {
+                Row::Stored(value) => value,
+                _ => {
+                    materialized = serde_json::to_value(record)?;
+                    &materialized
+                }
+            };
             let pos = row["pos"].as_u64().unwrap_or_default();
             let notes = &row["notes"];
             if let Some(name) = row["feed"].as_str() {
@@ -318,22 +425,24 @@ impl HiveNode {
                     mark: notes["b"].clone(),
                 };
                 t.runs.insert(notes["b"].clone(), pos);
-                pending.insert((from.to_owned(), notes["b"].clone(), pos), row.clone());
+                pending.insert((from.to_owned(), notes["b"].clone(), pos), record);
             } else if let Some(from) = row["act"].as_str() {
                 pending.shift_remove(&(from.to_owned(), notes["b"].clone(), pos));
             }
         }
-        for ((from, _, pos), row) in pending {
-            self.act(&from, pos, &row["body"], &row["notes"])
+        let mut actions = vec![];
+        for ((from, _, pos), record) in pending {
+            let entry = match &record.0 {
+                Row::Received { entry, .. } => entry.clone(),
+                Row::Stored(row) => Arc::new(json!([pos, row["body"], row["notes"]])),
+                _ => unreachable!("pending delivery"),
+            };
+            self.events
+                .push(Event::Message(from.clone(), entry[1].clone()));
+            actions.push(vec![JournalRow(Row::Act { from, entry })]);
         }
+        self.journal.extend(actions);
         Ok(())
-    }
-    fn act(&mut self, from: &str, pos: u64, body: &Value, notes: &Value) {
-        self.events
-            .push(Event::Message(from.to_owned(), body.clone()));
-        self.journal.push(vec![
-            json!({"act":from,"pos":pos,"notes":notes,"effect":body}),
-        ]);
     }
     pub fn own(&mut self, name: &str, max: usize) -> &mut Feed {
         self.feeds
@@ -347,12 +456,17 @@ impl HiveNode {
         self.own(name, max_entries).append(body, notes)
     }
     pub fn append(&mut self, name: &str, body: Value, mut notes: Value) -> u64 {
-        notes["b"] = json!(self.boot);
-        let epoch = self.own(name, usize::MAX).epoch.clone();
-        self.journal.push(vec![
-            json!({"feed":name,"epoch":epoch,"body":body,"notes":notes}),
-        ]);
-        self.put(name, body, notes, usize::MAX)
+        notes["b"] = Value::String(self.boot.clone());
+        let feed = self.own(name, usize::MAX);
+        let epoch = feed.epoch.clone();
+        let entry = feed.append_entry(body, notes);
+        let pos = feed.head;
+        self.journal.push(vec![JournalRow(Row::Append {
+            feed: name.into(),
+            epoch,
+            entry,
+        })]);
+        pos
     }
     pub fn send(&mut self, to: &str, body: Value) -> u64 {
         self.append(&format!("to/{to}"), body, Value::Null)
@@ -364,7 +478,7 @@ impl HiveNode {
         {
             feed.trim(feed.head);
             self.journal
-                .push(vec![json!({"trim":name,"pos":feed.head})]);
+                .push(vec![json!({"trim":name,"pos":feed.head}).into()]);
         }
     }
     fn post(&mut self, peer: &str, frame: Value) {
@@ -559,7 +673,7 @@ impl HiveNode {
             Mode::Listen(from.into()),
         )
     }
-    pub fn receive(&mut self, peer: &str, f: Value) -> io::Result<()> {
+    pub fn receive(&mut self, peer: &str, mut f: Value) -> io::Result<()> {
         if !self.links.contains_key(peer) {
             return Ok(());
         }
@@ -568,7 +682,7 @@ impl HiveNode {
             let id = string(&f[1])?.to_owned();
             let card = Card {
                 seq: number(&f[2])?,
-                links: serde_json::from_value(f[3].clone())?,
+                links: Vec::deserialize(&f[3])?,
                 boot: string(&f[4])?.into(),
                 lost: None,
             };
@@ -581,7 +695,10 @@ impl HiveNode {
         let ch = number(&f[1])?;
         match kind {
             "open" => self.serve(peer, ch, string(&f[2])?, Cursor::parse(&f[3])?),
-            "data" => self.take(peer, ch, &f[2], &f[3])?,
+            "data" => {
+                let entries = f.get_mut(2).map(Value::take).unwrap_or_default();
+                self.take(peer, ch, entries, &f[3])?
+            }
             "ack" => self.ack(peer, ch, string(&f[2])?, number(&f[3])?),
             "close" => self.stop(peer, ch),
             _ => (),
@@ -609,7 +726,7 @@ impl HiveNode {
         if mine && !agrees && from.epoch.as_ref() == Some(&feed.epoch) {
             feed.epoch = (self.mint)();
             self.journal
-                .push(vec![json!({"renew":own,"epoch":feed.epoch})]);
+                .push(vec![json!({"renew":own,"epoch":feed.epoch}).into()]);
         }
         let rank = if addressed {
             0
@@ -675,7 +792,7 @@ impl HiveNode {
             self.post(&peer, frame)
         }
     }
-    fn take(&mut self, peer: &str, ch: u64, entries: &Value, first: &Value) -> io::Result<()> {
+    fn take(&mut self, peer: &str, ch: u64, entries: Value, first: &Value) -> io::Result<()> {
         let Some((&id, sub)) = self
             .subs
             .iter_mut()
@@ -708,8 +825,11 @@ impl HiveNode {
             }
             return Ok(());
         }
-        let entries = entries.as_array().ok_or_else(|| invalid("bad entries"))?;
-        for e in entries {
+        let Value::Array(entries) = entries else {
+            return Err(invalid("bad entries"));
+        };
+        let nonempty = !entries.is_empty();
+        for e in &entries {
             number(&e[0])?;
         }
         let reset = first.get("epoch").is_some();
@@ -728,36 +848,43 @@ impl HiveNode {
         }
         let epoch = sub.cursor.epoch.clone();
         let after = sub.cursor.after;
-        match sub.mode.clone() {
+        match &sub.mode {
             Mode::Read => self.events.push(Event::Entries {
                 feed: name,
-                entries: entries.clone(),
+                entries,
                 reset,
                 head,
                 epoch,
                 floor,
             }),
+            Mode::Listen(_) if !nonempty => return Ok(()),
             Mode::Listen(from) => {
+                let t = self.taken.entry(from.clone()).or_default();
                 for entry in entries {
                     let pos = number(&entry[0])?;
-                    let notes = &entry[2];
-                    let body = &entry[1];
-                    let mark = notes["b"].clone();
-                    let t = self.taken.entry(from.clone()).or_default();
-                    if pos <= *t.runs.get(&mark).unwrap_or(&0) {
+                    let mark = &entry[2]["b"];
+                    if pos <= *t.runs.get(mark).unwrap_or(&0) {
                         continue;
                     }
                     t.runs.insert(mark.clone(), pos);
-                    t.cursor = Cursor {
+                    t.cursor.after = pos;
+                    t.cursor.done = pos;
+                    if t.cursor.epoch != epoch {
+                        t.cursor.epoch.clone_from(&epoch);
+                    }
+                    t.cursor.mark.clone_from(mark);
+                    let entry = Arc::new(entry);
+                    self.journal.push(vec![JournalRow(Row::Received {
+                        from: from.clone(),
                         epoch: epoch.clone(),
-                        after: pos,
-                        done: pos,
-                        mark,
-                    };
-                    self.journal.push(vec![
-                        json!({"from":from,"epoch":epoch,"pos":pos,"body":body,"notes":notes}),
-                    ]);
-                    self.act(&from, pos, body, notes);
+                        entry: entry.clone(),
+                    })]);
+                    self.events
+                        .push(Event::Message(from.clone(), entry[1].clone()));
+                    self.journal.push(vec![JournalRow(Row::Act {
+                        from: from.clone(),
+                        entry,
+                    })]);
                 }
             }
             Mode::Copy => {
@@ -780,14 +907,14 @@ impl HiveNode {
                     }
                 }
                 for e in entries {
-                    feed.accept(e.clone())
+                    feed.accept(Arc::new(e))
                 }
                 if local(&name).starts_with("to/") {
                     return Ok(());
                 }
             }
         }
-        if !entries.is_empty() {
+        if nonempty {
             self.done(id, after)
         }
         Ok(())
@@ -834,7 +961,7 @@ impl HiveNode {
             && pos <= f.head
         {
             self.journal
-                .push(vec![json!({"trim":local(name),"pos":pos})]);
+                .push(vec![json!({"trim":local(name),"pos":pos}).into()]);
             f.trim(pos);
         }
     }
@@ -877,6 +1004,31 @@ impl HiveNode {
         }
     }
     pub fn drain(&mut self) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.events);
+        self.schedule(|peer, data| events.push(Event::Frame(peer.into(), data.into_value())));
+        events
+    }
+    /// Same scheduling boundary as drain. Frames go into reusable per-peer
+    /// buffers; only local events are returned. Write before the next drain.
+    pub fn drain_jsonl(&mut self, batch: &mut HiveBatch) -> Vec<Event> {
+        batch.peers.retain(|p, b| {
+            b.clear();
+            self.links.contains_key(p)
+        });
+        self.events.retain(|e| {
+            if let Event::Frame(peer, value) = e {
+                let buf = batch.buffer(peer);
+                serde_json::to_writer(&mut *buf, value).expect("JSON value");
+                buf.push(b'\n');
+                false
+            } else {
+                true
+            }
+        });
+        self.schedule(|peer, data| data.encode(batch.buffer(peer)));
+        std::mem::take(&mut self.events)
+    }
+    fn schedule(&mut self, mut emit: impl FnMut(&str, Data<'_>)) {
         for (peer, link) in &mut self.links {
             for rank in 0..=2 {
                 loop {
@@ -900,7 +1052,7 @@ impl HiveNode {
                             None => feed.head,
                         };
                         if let Some(frame) = link.step(ch, feed, head, (self.now)()) {
-                            self.events.push(Event::Frame(peer.clone(), frame));
+                            emit(peer, frame);
                             progress = true;
                         }
                     }
@@ -910,14 +1062,13 @@ impl HiveNode {
                 }
             }
         }
-        std::mem::take(&mut self.events)
     }
     pub fn flight(&self, peer: &str) -> Option<(usize, f64)> {
         self.links.get(peer).map(|l| (l.flight, l.budget))
     }
 }
 impl Link {
-    fn step(&mut self, ch: u64, feed: &Feed, head: u64, now: u64) -> Option<Value> {
+    fn step<'a>(&mut self, ch: u64, feed: &'a Feed, head: u64, now: u64) -> Option<Data<'a>> {
         let r = &mut self.serving[&ch];
         let over =
             r.over || r.cursor.epoch.as_ref() != Some(&feed.epoch) || r.cursor.after < feed.floor;
@@ -942,9 +1093,9 @@ impl Link {
         } else {
             (self.budget.ceil() as usize).saturating_sub(self.flight)
         };
-        let (entries, bytes) = feed.after(r.cursor.after, CHUNK.min(room));
+        let (entries, bytes) = feed.batch(r.cursor.after, CHUNK.min(room));
         if let Some(last) = entries.last() {
-            r.cursor.after = last[0].as_u64().expect("validated cursor position");
+            r.cursor.after = last.value[0].as_u64().expect("validated cursor position");
             r.flight += bytes;
             if r.rank != 0 {
                 self.flight += bytes;
@@ -956,16 +1107,79 @@ impl Link {
             }
             return None;
         }
-        let mut frame = vec![json!("data"), json!(ch), Value::Array(entries)];
-        if over {
-            frame.push(json!({"head":head,"epoch":feed.epoch,"floor":feed.floor}))
+        let first = if over {
+            Some(json!({"head":head,"epoch":feed.epoch,"floor":feed.floor}))
         } else if r.first {
-            frame.push(json!({"head":head}))
-        }
+            Some(json!({"head":head}))
+        } else {
+            None
+        };
         r.first = false;
         self.turn += 1;
         r.turn = self.turn;
-        Some(Value::Array(frame))
+        Some(Data { ch, entries, first })
+    }
+}
+struct Data<'a> {
+    ch: u64,
+    entries: Vec<&'a Entry>,
+    first: Option<Value>,
+}
+impl Data<'_> {
+    fn into_value(self) -> Value {
+        let entries = self
+            .entries
+            .into_iter()
+            .map(|e| (*e.value).clone())
+            .collect();
+        let mut frame = vec!["data".into(), self.ch.into(), Value::Array(entries)];
+        frame.extend(self.first);
+        Value::Array(frame)
+    }
+    fn encode(self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(br#"["data","#);
+        serde_json::to_writer(&mut *buf, &self.ch).expect("channel number");
+        buf.extend_from_slice(b",[");
+        for (i, e) in self.entries.iter().enumerate() {
+            if i != 0 {
+                buf.push(b',');
+            }
+            buf.extend_from_slice(e.json.as_bytes());
+        }
+        buf.push(b']');
+        if let Some(first) = self.first {
+            buf.push(b',');
+            serde_json::to_writer(&mut *buf, &first).expect("feed metadata");
+        }
+        buf.extend_from_slice(b"]\n");
+    }
+}
+#[derive(Default)]
+pub struct HiveBatch {
+    peers: HashMap<String, Vec<u8>>,
+}
+impl HiveBatch {
+    fn buffer(&mut self, peer: &str) -> &mut Vec<u8> {
+        if !self.peers.contains_key(peer) {
+            self.peers.insert(peer.into(), Vec::new());
+        }
+        self.peers.get_mut(peer).expect("peer buffer")
+    }
+    pub fn bytes(&self, peer: &str) -> &[u8] {
+        self.peers.get(peer).map_or(&[], Vec::as_slice)
+    }
+    /// A slow peer must not retain the buffers of other peers in the same drain.
+    pub fn into_peers(self) -> impl Iterator<Item = (String, Vec<u8>)> {
+        self.peers
+            .into_iter()
+            .filter(|(_, bytes)| !bytes.is_empty())
+    }
+    pub async fn write_to(
+        &self,
+        peer: &str,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> io::Result<()> {
+        writer.write_all(self.bytes(peer)).await
     }
 }
 fn string(v: &Value) -> io::Result<&str> {
@@ -987,18 +1201,34 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Gateway JSON-lines envelope. Link routing stays in HiveNode, not in the socket.
 pub struct HiveLink {
     pub peer: String,
-    io: BufReader<WireStream>,
+    reader: HiveReader,
+    writer: HiveWriter,
+    output: Vec<u8>,
+}
+pub struct HiveReader {
+    io: BufReader<crate::wire::WireReader>,
     partial: Vec<u8>,
+}
+pub struct HiveWriter(tokio::io::WriteHalf<WireStream>);
+impl HiveWriter {
+    pub async fn write_batch(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes).await
+    }
 }
 impl HiveLink {
     pub async fn connect(stream: WireStream, id: &HiveNodeId) -> io::Result<Self> {
         if stream.service != "hive" {
             return Err(invalid("not a hive stream"));
         }
+        let (read, write) = stream.into_split();
         let mut link = Self {
             peer: String::new(),
-            io: BufReader::new(stream),
-            partial: vec![],
+            reader: HiveReader {
+                io: BufReader::new(read),
+                partial: vec![],
+            },
+            writer: HiveWriter(write),
+            output: vec![],
         };
         link.write(&json!({"node":id})).await?;
         let hello = link.read().await?;
@@ -1009,6 +1239,30 @@ impl HiveLink {
         link.peer = peer.to_owned();
         Ok(link)
     }
+    pub fn into_split(self) -> (HiveReader, HiveWriter) {
+        (self.reader, self.writer)
+    }
+    pub async fn read(&mut self) -> io::Result<Value> {
+        self.reader.read().await
+    }
+    pub async fn write_batch(&mut self, batch: &HiveBatch) -> io::Result<()> {
+        self.writer.write_batch(batch.bytes(&self.peer)).await
+    }
+    pub async fn write(&mut self, value: &Value) -> io::Result<()> {
+        self.output.clear();
+        serde_json::to_writer(&mut self.output, value)?;
+        self.output.push(b'\n');
+        self.writer.write_batch(&self.output).await
+    }
+    pub async fn receive(&mut self, node: &mut HiveNode) -> io::Result<()> {
+        let f = self.read().await?;
+        if f[0] == "open" && !f[2].as_str().is_some_and(allowed_feed) {
+            return self.write(&json!(["data", f[1], null])).await;
+        }
+        node.receive(&self.peer, f)
+    }
+}
+impl HiveReader {
     pub async fn read(&mut self) -> io::Result<Value> {
         const LIMIT: usize = 8 * 1024 * 1024;
         loop {
@@ -1025,7 +1279,7 @@ impl HiveLink {
             self.io.consume(len + usize::from(end.is_some()));
             if end.is_some() && !self.partial.is_empty() {
                 let raw = std::str::from_utf8(&self.partial).map_err(io::Error::other)?;
-                if utf16_code_units_len(raw) > LIMIT {
+                if json_units(raw) > LIMIT {
                     return Err(invalid("hive line too long"));
                 }
                 let frame = serde_json::from_str(raw)?;
@@ -1033,17 +1287,5 @@ impl HiveLink {
                 return Ok(frame);
             }
         }
-    }
-    pub async fn write(&mut self, value: &Value) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(value)?;
-        bytes.push(b'\n');
-        self.io.get_mut().write_all(&bytes).await
-    }
-    pub async fn receive(&mut self, node: &mut HiveNode) -> io::Result<()> {
-        let f = self.read().await?;
-        if f[0] == "open" && !f[2].as_str().is_some_and(allowed_feed) {
-            return self.write(&json!(["data", f[1], null])).await;
-        }
-        node.receive(&self.peer, f)
     }
 }

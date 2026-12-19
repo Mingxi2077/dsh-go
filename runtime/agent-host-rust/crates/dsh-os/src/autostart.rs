@@ -6,14 +6,15 @@ use std::{
 use winreg::{RegKey, enums::*};
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "dsh-go-agents";
+const RUNNER: &str = "DSHGo";
 fn command(exe: &Path) -> OsString {
     let mut s = OsString::from("\"");
     s.push(exe);
     s.push("\" --daemon");
     s
 }
-fn read(key: &RegKey) -> io::Result<Option<OsString>> {
-    match key.get_value(NAME) {
+fn read(key: &RegKey, name: &str) -> io::Result<Option<OsString>> {
+    match key.get_value(name) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -24,7 +25,7 @@ fn run(access: u32) -> io::Result<RegKey> {
 }
 pub fn enabled() -> io::Result<bool> {
     match run(KEY_QUERY_VALUE) {
-        Ok(k) => Ok(read(&k)?.is_some_and(|s| !s.is_empty())),
+        Ok(k) => Ok(read(&k, NAME)?.is_some_and(|s| !s.is_empty())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -33,7 +34,38 @@ pub fn set(executable: &Path, on: bool) -> io::Result<()> {
     set_command(&command(executable), on)
 }
 pub fn set_host(exe: &Path, root: &Path, ui: &Path, on: bool) -> io::Result<()> {
-    set_command(&host_command(exe, root, ui), on)
+    let expected = host_command(exe, root, ui);
+    if !on {
+        return set_command(&expected, false);
+    }
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(RUN, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    if let Some(line) = read(&key, NAME)?
+        && !line.is_empty()
+        && !owns_host(&line, exe, root, ui)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "dsh-go-agents autostart belongs to another installation or data directory",
+        ));
+    }
+    key.set_value(NAME, &expected)
+}
+// A renamed host may refresh only its own directory, UI and data root.
+fn owns_host(line: &OsStr, exe: &Path, root: &Path, ui: &Path) -> bool {
+    let Some((program, _)) = line
+        .to_str()
+        .and_then(|s| s.strip_prefix('"'))
+        .and_then(|s| s.split_once('"'))
+    else {
+        return false;
+    };
+    let program = Path::new(program);
+    program
+        .parent()
+        .zip(exe.parent())
+        .is_some_and(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+        && line.eq_ignore_ascii_case(host_command(program, root, ui))
 }
 fn host_command(exe: &Path, root: &Path, ui: &Path) -> OsString {
     let mut line = OsString::from("\"");
@@ -51,25 +83,85 @@ pub fn host_enabled(exe: &Path, root: &Path, ui: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    Ok(read(&key)?.is_some_and(|current| current == host_command(exe, root, ui)))
+    Ok(read(&key, NAME)?
+        .is_some_and(|current| current.eq_ignore_ascii_case(host_command(exe, root, ui))))
 }
+// Accept only the Runner/Setup launch forms, never a path embedded in arguments.
+fn runner_path(line: &str) -> Option<&Path> {
+    let line = line.trim();
+    let (path, args) = if let Some(quoted) = line.strip_prefix('"') {
+        quoted.split_once('"')?
+    } else {
+        line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()))
+    };
+    if !args.is_empty() && (!args.starts_with(char::is_whitespace) || args.trim() != "--minimized")
+    {
+        return None;
+    }
+    Some(Path::new(path))
+}
+
+fn owns_runner(exe: &Path, ui: &Path, line: &OsStr) -> bool {
+    let Some(dir) = ui.parent() else { return false };
+    ui.is_absolute()
+        && ui
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("dsh_go.exe"))
+        && exe
+            .as_os_str()
+            .eq_ignore_ascii_case(dir.join(r"data\host\dsh-agent-host.exe").as_os_str())
+        && line
+            .to_str()
+            .and_then(runner_path)
+            .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(ui.as_os_str()))
+}
+
+#[derive(Debug, PartialEq)]
+enum Migration {
+    Keep,
+    EnableAndRemove,
+    Remove,
+}
+fn migration(owned: bool, current: Option<&OsStr>, expected: &OsStr) -> Migration {
+    if !owned {
+        return Migration::Keep;
+    }
+    match current {
+        None => Migration::EnableAndRemove,
+        Some(line) if line.is_empty() => Migration::EnableAndRemove,
+        Some(line) if line.eq_ignore_ascii_case(expected) => Migration::Remove,
+        Some(_) => Migration::Keep,
+    }
+}
+
 pub fn refresh_host(exe: &Path, root: &Path, ui: &Path) -> io::Result<()> {
     let key = match run(KEY_QUERY_VALUE) {
         Ok(k) => k,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let Some(current) = read(&key)? else {
+    let mut current = read(&key, NAME)?;
+    let expected = host_command(exe, root, ui);
+    if let Some(old) = current.as_deref()
+        && !old.eq_ignore_ascii_case(&expected)
+        && owns_host(old, exe, root, ui)
+    {
+        set_host(exe, root, ui, true)?;
+        current = Some(expected.clone());
+    }
+    let Some(legacy) = read(&key, RUNNER)? else {
         return Ok(());
     };
-    // Do not take over a different data directory or the desktop login item.
-    let marker = format!(
-        r#"" daemon --tray --data "{}" --launch-ui ""#,
-        root.display()
-    );
-    let line = host_command(exe, root, ui);
-    if current != line && current.to_string_lossy().contains(&marker) {
-        set_command(&line, true)?;
+    let owned = owns_runner(exe, ui, &legacy);
+    match migration(owned, current.as_deref(), &expected) {
+        Migration::Keep => return Ok(()),
+        // Write first: a failed write must leave the working login item intact.
+        Migration::EnableAndRemove => set_host(exe, root, ui, true)?,
+        Migration::Remove => (),
+    }
+    let key = run(KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    if read(&key, RUNNER)?.as_ref() == Some(&legacy) {
+        key.delete_value(RUNNER)?;
     }
     Ok(())
 }
@@ -84,7 +176,9 @@ fn set_command(line: &OsStr, on: bool) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        disable_owned(read(&key)?.as_deref(), line, || key.delete_value(NAME))
+        disable_owned(read(&key, NAME)?.as_deref(), line, || {
+            key.delete_value(NAME)
+        })
     }
 }
 fn disable_owned(
@@ -92,7 +186,7 @@ fn disable_owned(
     expected: &OsStr,
     delete: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if current == Some(expected) {
+    if current.is_some_and(|line| line.eq_ignore_ascii_case(expected)) {
         delete()
     } else {
         Ok(())
@@ -107,7 +201,7 @@ pub fn refresh(executable: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if needs_refresh(read(&key)?.as_deref(), executable) {
+    if needs_refresh(read(&key, NAME)?.as_deref(), executable) {
         key.set_value(NAME, &command(executable))?;
         return Ok(true);
     }
@@ -116,6 +210,73 @@ pub fn refresh(executable: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runner_ownership_requires_the_bundled_ui_and_an_exact_command() {
+        let host = Path::new(r"C:\App 1\data\host\dsh-agent-host.exe");
+        let ui = Path::new(r"C:\App 1\dsh_go.exe");
+        let own = r#""c:\APP 1\DSH_GO.EXE" --minimized"#;
+        assert!(owns_runner(host, ui, OsStr::new(own)));
+        assert!(owns_runner(
+            host,
+            ui,
+            OsStr::new(r#""C:\App 1\dsh_go.exe""#)
+        ));
+        assert!(!owns_runner(
+            host,
+            Path::new(r"C:\Other\dsh_go.exe"),
+            OsStr::new(own)
+        ));
+        assert!(!owns_runner(
+            Path::new(r"C:\Else\data\host\dsh-agent-host.exe"),
+            ui,
+            OsStr::new(own)
+        ));
+        for line in [
+            r#""C:\App 10\dsh_go.exe" --minimized"#,
+            r#""C:\App 1\dsh_go.exe.bak" --minimized"#,
+            r#"cmd /c "C:\App 1\dsh_go.exe" --minimized"#,
+            r#""C:\App 1\dsh_go.exe" --data other"#,
+            r#""C:\App 1\dsh_go.exe --minimized"#,
+            r"C:\App 1\dsh_go.exe --minimized",
+            "",
+        ] {
+            assert!(!owns_runner(host, ui, OsStr::new(line)), "{line}");
+        }
+        assert_eq!(
+            runner_path(r"C:\App\dsh_go.exe --minimized"),
+            Some(Path::new(r"C:\App\dsh_go.exe"))
+        );
+    }
+
+    #[test]
+    fn migration_matrix_preserves_off_and_foreign_entries() {
+        let own = OsStr::new("owned");
+        for (runner, current, expected) in [
+            (false, None, Migration::Keep),
+            (false, Some(own), Migration::Keep),
+            (true, None, Migration::EnableAndRemove),
+            (true, Some(OsStr::new("")), Migration::EnableAndRemove),
+            (true, Some(own), Migration::Remove),
+            (true, Some(OsStr::new("foreign")), Migration::Keep),
+        ] {
+            assert_eq!(migration(runner, current, own), expected);
+        }
+    }
+
+    #[test]
+    fn host_ownership_allows_only_renames_with_matching_directories_and_ui() {
+        let exe = Path::new(r"C:\A\host.exe");
+        let root = Path::new(r"C:\A\data");
+        let ui = Path::new(r"C:\A\UI.exe");
+        let owns = |line: OsString| owns_host(&line, exe, root, ui);
+        assert!(owns(host_command(exe, root, ui)));
+        assert!(owns(host_command(Path::new(r"c:\a\old.exe"), root, ui)));
+        assert!(!owns(host_command(Path::new(r"C:\AB\host.exe"), root, ui)));
+        assert!(!owns(host_command(exe, Path::new(r"C:\B\data"), ui)));
+        assert!(!owns(host_command(exe, root, Path::new(r"C:\B\UI.exe"))));
+        assert!(!owns(command(exe)));
+    }
+
     #[test]
     fn disable_only_deletes_matching_host_command() -> io::Result<()> {
         let exe = Path::new(r"C:\A\host.exe");

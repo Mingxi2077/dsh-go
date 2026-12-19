@@ -47,6 +47,7 @@ pub trait HostControl: Send + Sync {
 }
 #[derive(Default)]
 struct TrayState {
+    exiting_pid: Option<u32>,
     menu: HashMap<String, String>,
     pending: Option<&'static str>,
 }
@@ -112,6 +113,12 @@ impl HostHttpService {
             stop: watch::channel(false).0,
             gateway: None,
         })
+    }
+    pub fn exiting_ui_pid(&self) -> Option<u32> {
+        self.tray.lock().expect("tray lock poisoned").exiting_pid
+    }
+    pub fn can_wake_ui(&self, pid: u32) -> bool {
+        self.exiting_ui_pid() != Some(pid)
     }
     pub fn tray_menu(&self) -> HashMap<String, String> {
         self.tray.lock().expect("tray lock poisoned").menu.clone()
@@ -448,6 +455,12 @@ async fn host(
                 .as_ref()
                 .ok_or_else(|| bad("host is not installed"))
         };
+        let ui_pid = || {
+            m["pid"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0)
+        };
         match s(&m, "action") {
             "stop" => host.explicit_stop()?,
             action @ ("restart" | "restart-idle") => {
@@ -467,12 +480,22 @@ async fn host(
                     .ok_or_else(|| bad("expected boolean on"))?,
             )?,
             "" if m["autostart"].is_boolean() => control()?.autostart(m["autostart"] == true)?,
+            "ui-exiting" if peer.is_none() => {
+                control()?;
+                if let Some(pid) = ui_pid() {
+                    host.tray.lock().map_err(crate::failed)?.exiting_pid = Some(pid);
+                }
+            }
             "register-ui" if peer.is_none() => {
                 let path = m["executable"].as_str().unwrap_or_else(|| s(&m, "exe"));
                 let exe = ui_executable(Path::new(path)).map_err(bad)?;
                 control()?.register_ui(&exe)?;
                 if let Some(menu) = m.get("trayMenu") {
                     host.update_menu(menu)?;
+                }
+                let mut tray = host.tray.lock().map_err(crate::failed)?;
+                if tray.exiting_pid != ui_pid() {
+                    tray.exiting_pid = None;
                 }
                 registered = true;
             }
@@ -753,7 +776,8 @@ async fn upgrade(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.max_frame_size(MAX)
+    ws.read_buffer_size(4 * 1024)
+        .max_frame_size(MAX)
         .max_message_size(MAX)
         .on_upgrade(move |socket| channel(host, socket))
 }
@@ -766,11 +790,27 @@ impl Drop for Subscription {
         self.task.abort()
     }
 }
+// Only the socket loop owns the receiver. Until a producer is installed this
+// select branch must stay pending, not wake the loop on a closed channel.
+#[derive(Default)]
+struct LazyQueue<T>(Option<(mpsc::UnboundedSender<T>, mpsc::UnboundedReceiver<T>)>);
+impl<T> LazyQueue<T> {
+    fn sender(&mut self) -> mpsc::UnboundedSender<T> {
+        self.0.get_or_insert_with(mpsc::unbounded_channel).0.clone()
+    }
+    async fn recv(&mut self) -> Option<T> {
+        match &mut self.0 {
+            Some((_, rx)) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 struct SocketState {
     active: HashMap<String, Subscription>,
     pending: HashMap<String, (u64, Value)>,
     seq: u64,
-    events: mpsc::UnboundedSender<(String, u64, Value)>,
+    events: LazyQueue<(String, u64, Value)>,
     peer: Option<String>,
 }
 impl SocketState {
@@ -797,7 +837,7 @@ impl SocketState {
         let mut first_row = rows.first().cloned();
         self.seq += 1;
         let generation = self.seq;
-        let events = self.events.clone();
+        let events = self.events.sender();
         let hub = hub.clone();
         let name = name.to_owned();
         let tag = route.clone();
@@ -868,7 +908,7 @@ impl SocketState {
         let epoch = attachment.snapshot["instanceId"].clone();
         self.seq += 1;
         let generation = self.seq;
-        let tx = self.events.clone();
+        let tx = self.events.sender();
         let name = feed.map_or_else(|| key.to_owned(), |m| format!("feed:{}", m[1]));
         let route = name.clone();
         let channel = feed.map(|m| m[1].clone());
@@ -922,17 +962,47 @@ impl SocketState {
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
     ws.send(Message::Text(v.to_string().into())).await.is_ok()
 }
+async fn gateway_status(hub: &Hub, request: &Value) -> String {
+    #[derive(serde::Serialize)]
+    struct Status<'a> {
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<ChannelError>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a Value>,
+    }
+    // Hub owns admission and the channel lock. Its dispatcher copies params,
+    // so only pass the parameterless operation, never the client's payload.
+    static STATUS: std::sync::LazyLock<Value> =
+        std::sync::LazyLock::new(|| json!({"op":"gateway-status"}));
+    let reply = match crate::commands::validate(request) {
+        Ok(_) => hub.dispatch_async(&STATUS, None).await,
+        Err(e) => Err(e),
+    };
+    let (result, error) = match reply {
+        Ok(value) => (Some(value), None),
+        Err(e) => (None, Some(e)),
+    };
+    serde_json::to_string(&Status {
+        ok: result.is_some(),
+        result,
+        error,
+        id: request.get("id"),
+    })
+    .expect("JSON status")
+}
 async fn channel(host: HostHttpService, mut ws: WebSocket) {
     let mut stop = host.stop.subscribe();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (push, mut pushed) = mpsc::unbounded_channel();
+    let mut push = LazyQueue::default();
     let mut jobs = JoinSet::<(u64, Value, Reply, bool)>::new();
     let mut preparing = JoinSet::new();
     let mut state = SocketState {
         active: HashMap::new(),
         pending: HashMap::new(),
         seq: 0,
-        events: tx,
+        events: LazyQueue::default(),
         peer: None,
     };
     if !send(&mut ws, json!({"op":"ready","v":1})).await {
@@ -943,7 +1013,7 @@ async fn channel(host: HostHttpService, mut ws: WebSocket) {
             _ = stop.changed() => {
                 break;
             },
-            Some((name,generation,msg)) = rx.recv() => {
+            Some((name,generation,msg)) = state.events.recv() => {
                 if state
                     .active
                     .get(&name)
@@ -957,7 +1027,7 @@ async fn channel(host: HostHttpService, mut ws: WebSocket) {
                     }
                 }
             },
-            Some(msg) = pushed.recv() => {
+            Some(msg) = push.recv() => {
                 if !send(&mut ws, msg).await {
                     break;
                 }
@@ -1021,8 +1091,16 @@ async fn channel(host: HostHttpService, mut ws: WebSocket) {
                     preparing.spawn_blocking(move || (seq, m, actor.and_then(SocketState::prepare)));
                     continue;
                 }
+                if op == "gateway-status" {
+                    let reply = tokio::select! {
+                        _ = stop.changed() => break,
+                        reply = Box::pin(gateway_status(&host.hub, &m)) => reply,
+                    };
+                    if ws.send(Message::Text(reply.into())).await.is_err() { break; }
+                    continue;
+                }
                 if matches!(op, "close" | "detach" | "link") {
-                    let result = host.hub.execute(&m).await;
+                    let result = Box::pin(host.hub.execute(&m)).await;
                     let linked = op == "link" && result.is_ok();
                     if !send(&mut ws, reply(&m, result)).await {
                         break;
@@ -1041,13 +1119,13 @@ async fn channel(host: HostHttpService, mut ws: WebSocket) {
                     continue;
                 }
                 let hub = host.hub.clone();
-                let progress = push.clone();
+                let progress = (op == "install").then(|| push.sender());
                 jobs.spawn(async move {
                     let cached = hub.cached_sessions(&m).await;
                     let hot = cached.is_some();
                     let result = match cached {
                         Some(rows) => Ok(rows),
-                        None => hub.dispatch_async(&m, Some(progress)).await,
+                        None => hub.dispatch_async(&m, progress).await,
                     };
                     (seq, m, result, hot)
                 });
@@ -1073,9 +1151,13 @@ async fn channel(host: HostHttpService, mut ws: WebSocket) {
                 }
                 if hot {
                     let hub = host.hub.clone();
-                    let push = push.clone();
+                    let push = push.sender();
                     tokio::spawn(async move {
-                        match hub.dispatch_async(&m, None).await {
+                        let result = tokio::select! {
+                            _ = push.closed() => return,
+                            result = hub.dispatch_async(&m, None) => result,
+                        };
+                        match result {
                             Ok(rows) => { let _ = push.send(json!({"op":"sessions","backend":m["backend"],"cwd":m["cwd"],"sessions":rows["sessions"]})); }
                             Err(error) => eprintln!("refresh Codex sessions: {error}"),
                         }
@@ -1185,5 +1267,27 @@ mod body_tests {
         let value = body_json(body, 1024).await?;
         assert_eq!(value["text"], "中文😀");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[tokio::test]
+    async fn no_queue_before_first_sender_and_disconnect_releases_producers() {
+        use futures_util::FutureExt;
+        let mut queue = LazyQueue::<u64>::default();
+        assert!(queue.recv().now_or_never().is_none());
+        assert!(queue.0.is_none());
+        let tx = queue.sender();
+        let other = queue.sender();
+        assert!(tx.same_channel(&other));
+        tx.send(1).unwrap();
+        other.send(2).unwrap();
+        assert_eq!(queue.recv().await, Some(1));
+        assert_eq!(queue.recv().await, Some(2));
+        drop(queue);
+        assert!(other.is_closed());
+        assert!(tx.send(3).is_err());
     }
 }

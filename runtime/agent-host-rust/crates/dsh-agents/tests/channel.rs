@@ -405,3 +405,189 @@ async fn wire_credit_half_close_and_reset() {
         std::io::ErrorKind::ConnectionReset
     );
 }
+
+async fn socket(
+    base: &str,
+) -> WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("{}{BASE}/channel", base.replace("http:", "ws:"))
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", "Bearer test".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    assert_eq!(recv(&mut ws).await, json!({"op":"ready","v":1}));
+    ws
+}
+
+#[tokio::test]
+async fn ws_read_buffer_is_not_a_frame_or_message_limit() {
+    use dsh_agents::commands::MAX;
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let d = tempfile::tempdir().unwrap();
+    let host = HostHttpService::new(Hub::simulation(d.path()).unwrap(), "test".into()).unwrap();
+    let base = serve(&host).await;
+    let mut ws = socket(&base).await;
+    let frame = |size| {
+        let mut text = String::from(r#"{"op":"gateway-status","id":7,"padding":""#);
+        text.push_str(&"x".repeat(size - text.len() - 2));
+        text.push_str("\"}");
+        text
+    };
+    for size in [1 << 20, MAX - 1, MAX] {
+        ws.send(Message::text(frame(size))).await.unwrap();
+        let r = recv(&mut ws).await;
+        assert_eq!(r["id"], 7);
+        assert_eq!(r["ok"], true);
+    }
+    let text = r#"{"op":"gateway-status","id":"汉🙂"}"#;
+    let split = text.find('🙂').unwrap() + 2;
+    let (a, b) = text.as_bytes().split_at(split);
+    let fragment = |bytes: &[u8], kind, last| {
+        Message::Frame(Frame::message(bytes.to_vec(), OpCode::Data(kind), last))
+    };
+    ws.feed(fragment(a, Data::Text, false)).await.unwrap();
+    ws.send(fragment(b, Data::Continue, true)).await.unwrap();
+    assert_eq!(recv(&mut ws).await["id"], "汉🙂");
+    ws.close(None).await.unwrap();
+    for fragmented in [false, true] {
+        let mut ws = socket(&base).await;
+        let text = frame(MAX + 1);
+        let bytes = text.as_bytes();
+        let result = if fragmented {
+            ws.send(fragment(&bytes[..MAX / 2], Data::Text, false))
+                .await
+                .unwrap();
+            ws.send(fragment(&bytes[MAX / 2..], Data::Continue, true))
+                .await
+        } else {
+            ws.send(Message::text(text)).await
+        };
+        // A header-only rejection can reset the socket before the write completes.
+        if result.is_ok() {
+            assert!(matches!(
+                timeout(Duration::from_secs(5), ws.next()).await.unwrap(),
+                None | Some(Err(_) | Ok(Message::Close(_)))
+            ));
+        }
+    }
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn ws_gateway_status_matches_hub_and_respects_shutdown() {
+    let d = tempfile::tempdir().unwrap();
+    let host = HostHttpService::new(Hub::simulation(d.path()).unwrap(), "test".into()).unwrap();
+    let base = serve(&host).await;
+    let url = format!("{}{BASE}/channel", base.replace("http:", "ws:"));
+    assert!(
+        matches!(tokio_tungstenite::connect_async(url).await, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==401)
+    );
+    let mut ws = socket(&base).await;
+    let status = json!({"op":"gateway-status"});
+    let expected = host.hub.execute(&status).await.unwrap();
+    for id in [
+        None,
+        Some(json!(null)),
+        Some(json!({"a":["汉",1]})),
+        Some(json!("s")),
+    ] {
+        let mut req = status.clone();
+        let mut reply = json!({"ok":true,"result":expected});
+        if let Some(id) = id {
+            req["id"] = id.clone();
+            reply["id"] = id;
+        }
+        ws.send(Message::text(req.to_string())).await.unwrap();
+        assert_eq!(recv(&mut ws).await, reply);
+    }
+    host.hub.shutdown().await.unwrap();
+    let error = host.hub.execute(&status).await.unwrap_err();
+    assert_eq!(error.code, "disposed");
+    assert_eq!(
+        ws.request(json!({"op":"gateway-status","id":8})).await,
+        json!({"ok":false,"id":8,"error":error})
+    );
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn ws_lazy_subscriptions_replace_cancel_and_release_listeners() {
+    let d = tempfile::tempdir().unwrap();
+    let host = HostHttpService::new(Hub::simulation(d.path()).unwrap(), "test".into()).unwrap();
+    let base = serve(&host).await;
+    socket(&base).await.close(None).await.unwrap();
+    let key = host
+        .hub
+        .open(
+            json!({"backend":"mock","target":{"kind":"create","cwd":d.path()}}),
+            false,
+        )
+        .await
+        .unwrap();
+    let actor = host.hub.session(&key).unwrap();
+    let detached = || async {
+        timeout(Duration::from_secs(3), async {
+            while !actor.lock().unwrap().detached() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let mut ws = socket(&base).await;
+    for _ in 0..3 {
+        for id in 1..=2 {
+            assert_eq!(
+                ws.request(json!({"op":"attach","key":key,"id":id})).await["ok"],
+                true
+            );
+            assert!(!actor.lock().unwrap().detached());
+        }
+        assert_eq!(
+            ws.request(json!({"op":"detach","key":key,"id":3})).await["ok"],
+            true
+        );
+        detached().await;
+    }
+    let linked = ws.request(json!({"op":"link","id":4,"node":"peer"})).await;
+    assert_eq!(recv(&mut ws).await[0], "node");
+    let feed = format!("{}/s/{key}", linked["result"]["node"].as_str().unwrap());
+    for ch in [1, 2, 1] {
+        ws.send(Message::text(json!(["open", ch, feed, {}]).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut ws).await[3]["head"], 0);
+    }
+    host.hub
+        .execute(&json!({"op":"submit","key":key,"input":{"text":"并发","clientMessageId":"push"}}))
+        .await
+        .unwrap();
+    let mut positions = [0, 0];
+    let mut done = [false, false];
+    while !done.iter().all(|&v| v) {
+        let v = recv(&mut ws).await;
+        let i = v[1].as_u64().unwrap() as usize - 1;
+        positions[i] += 1;
+        assert_eq!(v[2][0][0], positions[i]);
+        done[i] = v[2][0][1]["type"] == "turn.end";
+    }
+    assert_eq!(positions[0], positions[1]);
+    for ch in [1, 2] {
+        ws.send(Message::text(json!(["close", ch]).to_string()))
+            .await
+            .unwrap();
+    }
+    detached().await;
+    assert_eq!(
+        ws.request(json!({"op":"attach","key":key,"id":5})).await["ok"],
+        true
+    );
+    drop(ws);
+    detached().await;
+    host.hub.close(&key).unwrap();
+    host.shutdown();
+}

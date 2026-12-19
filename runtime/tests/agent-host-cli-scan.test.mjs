@@ -19,6 +19,7 @@ import {
   splitPathEnv,
 } from '../agent-host/lib/agents/cli-env.js';
 import { CliPaths, normalizeOverridePath } from '../agent-host/lib/agents/cli-paths.js';
+import * as vendor from '../agent-host/lib/vendor/agent-backends/agent-backends.mjs';
 import { AgentHub as HostHub } from '../agent-host/lib/agents/hub.js';
 import { AgentHub as BridgeHub } from '../bridge/dsh-go-bridge/lib/agents/hub.js';
 import { createAgentCommands as hostCommands } from '../agent-host/lib/agents/commands.js';
@@ -320,6 +321,7 @@ function makeHubFixture(t, Hub, commandsFactory, routesFactory, {
   });
 
   const module = {
+    ...vendor,
     CLAUDE_SDK_VERSION: '0.9.9',
     claudeBackend: makeBackend('claude', 'Claude Code'),
     codexBackend: makeBackend('codex', 'Codex'),
@@ -374,6 +376,128 @@ for (const [name, Hub, commandsFactory, routesFactory] of [
   ['host', HostHub, hostCommands, hostRoutes],
   ['bridge', BridgeHub, bridgeCommands, bridgeRoutes],
 ]) {
+  test(`${name}: channels shares a command across ACP targets and sees live tool directories`, async t => {
+    const saved = process.env.PNPM_HOME;
+    t.after(() => {
+      if (saved === undefined) delete process.env.PNPM_HOME;
+      else process.env.PNPM_HOME = saved;
+    });
+    process.env.PNPM_HOME = 'first';
+    const homes = [];
+    const { hub } = makeHubFixture(t, Hub, commandsFactory, routesFactory, {
+      locateImpl(cmd, { env }) {
+        if (cmd !== 'gemini') return;
+        homes.push(env.PNPM_HOME);
+        if (env.PNPM_HOME === 'second') return { executablePath: 'gemini' };
+      },
+    });
+    const { id } = await hub.addCustomAgent({ label: 'Second Gemini', command: 'gemini', args: [] });
+    await hub.list({ only: ['codex'] });
+    const flags = async () => (await hub.channels()).targets
+      .filter(row => row.backend === 'acp:gemini' || row.backend === id).map(row => row.installed);
+    assert.deepEqual(await flags(), [false, false]);
+    process.env.PNPM_HOME = 'second';
+    assert.deepEqual(await flags(), [true, true]);
+    assert.deepEqual(homes, ['first', 'second']);
+  });
+
+  test(`${name}: channels follows CLI environment changes, vendor invalidation and full detection`, async t => {
+    let installed = false, probes = 0, invalidations = 0;
+    let tool = 'C:\\first';
+    const saved = process.env.PNPM_HOME;
+    delete process.env.PNPM_HOME;
+    t.after(() => { if (saved !== undefined) process.env.PNPM_HOME = saved; });
+    const cliEnv = new CliEnvironmentManager({
+      platform: 'win32', existsSync: () => false,
+      runReg: async () => `HKEY_CURRENT_USER\\Environment\r\n    PNPM_HOME    REG_SZ    ${tool}\r\n`,
+    });
+    const { hub } = makeHubFixture(t, Hub, commandsFactory, routesFactory, {
+      cliEnv,
+      locateImpl(cmd) {
+        if (cmd !== 'gemini') return;
+        probes++;
+        if (installed) return { executablePath: 'gemini' };
+      },
+      invalidateScanCache() { invalidations++; },
+      detectImpl: async () => ({ installed: false }),
+    });
+    const hasGemini = async () => (await hub.channels()).targets.find(row => row.backend === 'acp:gemini').installed;
+    await cliEnv.resolve();
+    assert.equal(await hasGemini(), false);
+    assert.equal(await hasGemini(), false);
+    assert.equal(probes, 1);
+    tool = 'C:\\second';
+    installed = true;
+    await cliEnv.resolve({ refresh: true });
+    assert.equal(await hasGemini(), true);
+    assert.equal(probes, 2);
+    installed = false;
+    const previous = invalidations;
+    await hub.list({ mode: 'fast', only: ['codex'], refresh: true });
+    assert.ok(invalidations > previous);
+    assert.equal(await hasGemini(), false);
+    assert.equal(probes, 3);
+    installed = true;
+    await hub.list({ only: ['acp:gemini'] });
+    assert.equal(await hasGemini(), false, 'completed detection wins over the locator');
+    assert.equal(probes, 3);
+    await hub.list({ mode: 'fast', only: ['acp:gemini'], refresh: true });
+    assert.equal(await hasGemini(), true, 'explicit fast refresh discards a stale full result');
+  });
+
+  test(`${name}: channels during environment refresh does not cancel the fresh scan`, async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    let pause = false;
+    const cliEnv = new CliEnvironmentManager({
+      platform: 'win32', existsSync: () => false,
+      runReg: async () => {
+        if (pause) {
+          entered.resolve();
+          await release.promise;
+        }
+        return '';
+      },
+    });
+    const { hub } = makeHubFixture(t, Hub, commandsFactory, routesFactory, { cliEnv });
+    await cliEnv.resolve();
+    await hub.channels();
+    pause = true;
+    const listing = hub.list({ refresh: true });
+    await entered.promise;
+    await hub.channels();
+    release.resolve();
+    assert.equal((await listing).find(row => row.id === 'codex').installed, true);
+  });
+
+  test(`${name}: channels expires full detection at 30 seconds and only rechecks the executable`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+    let installed = true, probes = 0;
+    const { hub, detectCalls } = makeHubFixture(t, Hub, commandsFactory, routesFactory, {
+      detectImpl: async () => ({ installed, auth: 'ok' }),
+      locateImpl(cmd) {
+        if (cmd !== 'gemini') return;
+        probes++;
+        if (installed) return { executablePath: 'gemini' };
+      },
+    });
+    const geminiTarget = async () => (await hub.channels()).targets.find(row => row.backend === 'acp:gemini');
+    const rows = await hub.list({ only: ['acp:gemini'] });
+    assert.equal(rows.find(row => row.id === 'acp:gemini').installed, true);
+    installed = false;
+    t.mock.timers.tick(29_999);
+    const fresh = await geminiTarget();
+    assert.equal(fresh.installed, true);
+    assert.equal(fresh.account, 'ok');
+    assert.equal(probes, 0);
+    t.mock.timers.tick(1);
+    const expired = await geminiTarget();
+    assert.equal(expired.installed, false);
+    assert.equal(expired.account, 'unknown');
+    assert.equal((await geminiTarget()).installed, false);
+    assert.equal(probes, 1, 'subsequent reads share the lightweight miss');
+    assert.equal(detectCalls.length, 1, 'channels must not start another full detection');
+  });
+
   test(`${name}: mode=fast locates binaries without running detect(), distinguishes checking/needs-component/not-installed, and does not poison full cache`, async t => {
     const locatedMap = {
       claude: { executablePath: '/opt/bin/claude', source: 'homebrew', offPath: true },
@@ -465,11 +589,14 @@ for (const [name, Hub, commandsFactory, routesFactory] of [
     const fakeBin = join(f.root, WINDOWS ? 'custom-gemini.exe' : 'custom-gemini');
     writeFileSync(fakeBin, 'stub', { mode: 0o755 });
 
+    const gemini = async () => (await f.hub.channels()).targets.find(row => row.backend === 'acp:gemini');
+    assert.equal((await gemini()).installed, false);
     // Set override on ACP preset.
     const setRes = await f.commands['backend-path-set']({ backend: 'acp:gemini', path: `"${fakeBin}"` });
     assert.equal(setRes.backend, 'acp:gemini');
     assert.equal(setRes.overridePath, fakeBin);
     assert.equal(setRes.item.installed, true);
+    assert.equal((await gemini()).installed, true);
     assert.equal(setRes.item.status, 'ready');
     assert.equal(setRes.item.overridePath, fakeBin);
     assert.equal(setRes.item.executablePath, fakeBin);
@@ -478,6 +605,7 @@ for (const [name, Hub, commandsFactory, routesFactory] of [
     // Opening a session passes the overridden spec.command and host.executableOverride.
     await f.hub.start({ backendId: 'acp:gemini', target: { kind: 'create', cwd: f.root } });
     assert.equal(f.openCalls.at(-1).command, fakeBin);
+    assert.equal((await gemini()).liveCount, 1);
     assert.equal(f.openCalls.at(-1).host.executableOverride, fakeBin);
 
     // Set override on Codex -> injects CODEX_EXECUTABLE and executableOverride on open().
@@ -539,6 +667,7 @@ for (const [name, Hub, commandsFactory, routesFactory] of [
     assert.equal(cleared.overridePath, null);
     assert.equal(cleared.item.overridePath, undefined);
     assert.equal(cleared.item.installed, false);
+    assert.equal((await gemini()).installed, false);
     assert.equal(f.specs.get('acp:gemini').command, 'gemini');
   });
 
@@ -613,7 +742,6 @@ test('agent-host and bridge lib/agents modules remain in sync', () => {
 // ── End-to-end integration with real vendored agent-backends.mjs ──────────────
 
 test('real vendored agent-backends.mjs exports discovery API and drives mode=fast + full detect + backend-path-set end to end', async t => {
-  const vendor = await import('../agent-host/lib/vendor/agent-backends/agent-backends.mjs');
   for (const name of [
     'discoverExecutable',
     'discoverExecutables',

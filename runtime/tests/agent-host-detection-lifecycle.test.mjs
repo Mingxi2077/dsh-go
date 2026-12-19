@@ -1,9 +1,12 @@
 // Detection belongs to the hub until the vendor Promise settles, even after a timeout.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import * as vendor from '../agent-host/lib/vendor/agent-backends/agent-backends.mjs';
 import { AgentHub as HostHub } from '../agent-host/lib/agents/hub.js';
 import { AgentHub as BridgeHub } from '../bridge/dsh-go-bridge/lib/agents/hub.js';
 
@@ -19,17 +22,96 @@ function fixture(t, Hub, hooks = {}) {
       return id === 'codex' && hooks.detect ? hooks.detect(host) : Promise.resolve({ installed: true });
     },
   });
-  const module = { claudeBackend: backend('claude'), codexBackend: backend('codex'), ACP_PRESETS: [] };
-  const hub = new Hub({ dataRoot: root, load: async () => { await hooks.load?.(); return module; } });
+  const module = { ...vendor, locateExecutable: undefined, claudeBackend: backend('claude'), codexBackend: backend('codex'), ACP_PRESETS: [] };
+  const hub = new Hub({ dataRoot: root, cliEnv: hooks.cliEnv, load: async () => { await hooks.load?.(); return module; } });
   t.after(async () => {
     hooks.release?.();
     await hub.dispose();
     rmSync(root, { recursive: true, force: true });
   });
-  return { hub, calls };
+  return { hub, calls, root };
 }
 
 for (const [name, Hub] of [['host', HostHub], ['bridge', BridgeHub]]) {
+  test(`${name} channels drops a cached miss after install and a cached hit after removal and refresh`, async t => {
+    const { hub, root } = fixture(t, Hub, { detect: async () => ({ installed: existsSync(cli) }) });
+    const cli = join(root, process.platform === 'win32' ? 'codex.exe' : 'codex');
+    const saved = { PATH: process.env.PATH, DSH_GO_NO_HOST_ENV_PROBE: process.env.DSH_GO_NO_HOST_ENV_PROBE };
+    Object.assign(process.env, { PATH: root, DSH_GO_NO_HOST_ENV_PROBE: '1' });
+    writeFileSync(join(root, 'npm'), '', { mode: 0o755 });
+    // Run the real install lifecycle, substituting only the npm subprocess.
+    const spawn = childProcess.spawn;
+    const npm = t.mock.method(childProcess, 'spawn', (_file, args) => {
+      if (args.includes('install')) writeFileSync(cli, '', { mode: 0o755 });
+      return spawn(process.execPath, ['-e', ''], { windowsHide: true });
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      npm.mock.restore();
+      syncBuiltinESMExports();
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+    const installed = async () => (await hub.channels()).targets.find(row => row.backend === 'codex').installed;
+    assert.equal(await installed(), false);
+    assert.deepEqual(await hub.install('codex'), { ok: true });
+    assert.equal(await installed(), true);
+    rmSync(cli);
+    await hub.list({ only: ['codex'], refresh: true });
+    assert.equal(await installed(), false);
+  });
+
+  test(`${name} a late environment resolution cannot overwrite a newer refresh`, async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const current = { PATH: 'new' };
+    let resolves = 0;
+    const { hub, calls } = fixture(t, Hub, {
+      cliEnv: {
+        lastResolvedAt: 0,
+        invalidate() {},
+        cachedDelta: () => current,
+        cachedEnv: () => current,
+        async resolve() {
+          if (++resolves > 1) return { env: current };
+          entered.resolve();
+          return release.promise;
+        },
+      },
+      detect: async host => ({ installed: host.env.PATH === 'new' }),
+    });
+    const list = async refresh => (await hub.list({ only: ['codex'], refresh })).find(row => row.id === 'codex');
+    const installed = async () => (await hub.channels()).targets.find(row => row.backend === 'codex').installed;
+    const older = list(true);
+    await entered.promise;
+    assert.equal((await list(true)).installed, true);
+    assert.equal(await installed(), true);
+    release.resolve({ env: { PATH: 'old' } });
+    await older;
+    assert.equal(await installed(), true);
+    assert.equal((await list(false)).installed, true);
+    assert.deepEqual(calls, ['codex'], 'the stale environment must not start a probe');
+  });
+
+  test(`${name} a late full scan cannot replace channels results for a new PATH`, async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const { hub, root } = fixture(t, Hub, {
+      detect: () => { entered.resolve(); return release.promise; },
+      release: () => release.resolve({ installed: true }),
+    });
+    const oldPath = process.env.PATH;
+    t.after(() => { process.env.PATH = oldPath; });
+    const listing = hub.list({ only: ['codex'] });
+    await entered.promise;
+    process.env.PATH = root;
+    const installed = async () => (await hub.channels()).targets.find(row => row.backend === 'codex').installed;
+    assert.equal(await installed(), false);
+    release.resolve({ installed: true });
+    await listing;
+    assert.equal(await installed(), false);
+  });
+
   test(`${name} dispose waits for raw detection after the list timeout result`, async t => {
     const entered = Promise.withResolvers(), release = Promise.withResolvers();
     const { hub } = fixture(t, Hub, {

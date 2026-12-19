@@ -70,6 +70,13 @@ const NO_JOURNAL = { push() {}, flat: () => [] };
 // node messages; never another host's private session feeds (`s/...`).
 const RELAYED_FEED = /^(?:hive$|talk$|t\/|to\/)/;
 const DETECT_TTL_MS = 30_000;
+// Only executable discovery inputs, never the entire process environment.
+const CLI_LOCATION_VARS = [
+  'PATHEXT', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'SystemRoot',
+  'NPM_CONFIG_PREFIX', 'PNPM_HOME', 'VOLTA_HOME', 'BUN_INSTALL', 'FNM_DIR', 'FNM_MULTISHELL_PATH', 'NVM_DIR',
+  'NVM_HOME', 'NVM_SYMLINK', 'SCOOP', 'SCOOP_GLOBAL', 'ChocolateyInstall', 'ASDF_DATA_DIR', 'MISE_DATA_DIR',
+  'CARGO_HOME', 'DENO_INSTALL', 'CLAUDE_CODE_EXECUTABLE', 'CODEX_EXECUTABLE',
+];
 const DETECT_TIMEOUT_MS = 20_000;
 const PHONE_ACP_DETECT_TIMEOUT_MS = 45_000;
 const ENV_REFRESH_DEBOUNCE_MS = 2_000;
@@ -171,8 +178,11 @@ export class AgentHub {
   #wslScanner;
   #sessionModes;
   #detected = new Map();
+  #channelLocations = new Map();
+  #scanEnvironment;
   #detecting = new Set();
   #detectPending = new Map();
+  #scanSeq = 0;
   #detectSeq = new Map();
   #querying = new Set();
   #catalogs = new Map();
@@ -594,6 +604,8 @@ export class AgentHub {
     if (wsl !== undefined && typeof wsl !== 'boolean') {
       throw new AgentError('bad-request', 'wsl must be a boolean');
     }
+    // Order scans before resolving the environment: an older snapshot can arrive last.
+    const seq = ++this.#scanSeq;
     const { module, backends } = await this.#backends();
     if (this.#disposed) throw new AgentError('disposed', 'agent hub is closed');
     await this.#syncSettingsOnce();
@@ -604,22 +616,28 @@ export class AgentHub {
     const probesAny = only === undefined || only.length > 0;
     const includeWsl = wsl === false ? false : wsl === true ? true : probesAny;
 
+    const selected = id => (only === undefined || only.includes(id)) && seq >= (this.#detectSeq.get(id) ?? 0);
     let envSnapshot;
-    if (probesAny) {
+    if (probesAny && [...backends.keys()].some(selected)) {
+      if (this.#scanEnvironment) this.#syncScanEnvironment();
       const now = Date.now();
       const envRecentlyResolved = this.#cliEnv.lastResolvedAt > 0 && now - this.#cliEnv.lastResolvedAt < ENV_REFRESH_DEBOUNCE_MS;
       const shouldForceEnv = refresh && (only === undefined || fast || !envRecentlyResolved);
-      if (shouldForceEnv) {
-        this.#cliEnv.invalidate();
-        module.invalidateScanCache?.();
-      } else if (refresh) {
-        module.invalidateScanCache?.();
+      if (shouldForceEnv) this.#cliEnv.invalidate();
+      if (refresh) {
+        this.#invalidateScanCache();
+        for (const id of backends.keys()) {
+          if (!selected(id)) continue;
+          this.#detectSeq.set(id, seq);
+          this.#invalidateDetection(id);
+        }
       }
       envSnapshot = await this.#cliEnv.resolve({ refresh: shouldForceEnv }).catch(() => ({
         env: this.#cliEnv.cachedEnv(),
         loginPath: undefined,
       }));
       if (this.#disposed) throw new AgentError('disposed', 'agent hub is closed');
+      this.#syncScanEnvironment();
     }
 
     const shouldRefreshWsl = refresh && (only === undefined || wsl === true);
@@ -635,15 +653,15 @@ export class AgentHub {
       const host = this.#host(backend.id, cwd, locale, undefined, { envSnapshot });
       const lang = host.locale();
       const cached = this.#detected.get(backend.id);
-      const selected = only === undefined || only.includes(backend.id);
       const cacheFresh = cached !== undefined && !refresh && cached.cwd === cwd && cached.locale === lang
         && Date.now() - cached.at < DETECT_TTL_MS;
       let detection = cached?.detection;
-      if (selected && !cacheFresh) {
+      if (selected(backend.id) && !cacheFresh) {
+        this.#channelLocations.delete(backend.id);
         if (fast) {
           detection = this.#locateFast(backend, module, envSnapshot);
         } else {
-          detection = await this.#detect(backend, host, { refresh, cwd, locale: lang, envSnapshot, module });
+          detection = await this.#detect(backend, host, { seq, refresh, cwd, locale: lang, envSnapshot, module });
         }
       }
       const install = detection?.installed === false && detection?.status !== 'checking' && installationOf(backend.id, module);
@@ -703,15 +721,34 @@ export class AgentHub {
     if (backendId === 'acp:agy') this.#agyOauthStatus = undefined;
     this.#invalidateDetection(backendId);
     this.#catalogs.delete(backendId);
-    this.#vendor?.invalidateScanCache?.();
+    this.#invalidateScanCache();
     this.#cliEnv.invalidate();
     const { backends: rows } = await this.listSnapshot({ locale, cwd, refresh: true, only: [backendId], wsl: false });
     return { backend: backendId, overridePath, item: rows.find(row => row.id === backendId) ?? null };
   }
 
+  #invalidateScanCache() {
+    this.#channelLocations.clear();
+    this.#vendor.invalidateScanCache?.();
+  }
+
+  #syncScanEnvironment() {
+    // The manager already keys its snapshot by PATH, but not by tool directories.
+    const base = CLI_LOCATION_VARS.map(name => process.env[name]).join('\0');
+    const previous = this.#scanEnvironment;
+    if (previous && previous.base !== base) this.#cliEnv.invalidate();
+    const paths = JSON.stringify([process.env.PATH, this.#cliEnv.cachedDelta()]);
+    if (previous && (previous.base !== base || previous.paths !== paths)) {
+      this.#invalidateScanCache();
+      // Retire in-flight probes too: an old PATH must not win after a slow detect().
+      for (const id of this.#backendMap.keys()) this.#invalidateDetection(id);
+    }
+    this.#scanEnvironment = { base, paths };
+  }
+
   #invalidateDetection(id) {
+    this.#channelLocations.delete(id);
     this.#detected.delete(id);
-    this.#detectSeq.set(id, (this.#detectSeq.get(id) ?? 0) + 1);
     for (const key of this.#detectPending.keys()) {
       if (key.startsWith(`${id}\0`)) this.#detectPending.delete(key);
     }
@@ -775,15 +812,16 @@ export class AgentHub {
     });
   }
 
-  #detect(backend, host, { refresh = false, cwd, locale, envSnapshot, module }) {
+  #detect(backend, host, { seq, refresh = false, cwd, locale, envSnapshot, module }) {
     if (this.#disposed) throw new AgentError('disposed', 'agent hub is closed');
     const key = `${backend.id}\0${cwd}\0${locale}`;
     const existing = refresh ? undefined : this.#detectPending.get(key);
     if (existing !== undefined) return existing;
-    const seq = (this.#detectSeq.get(backend.id) ?? 0) + 1;
     this.#detectSeq.set(backend.id, seq);
     const pending = this.#probe(backend, host, { envSnapshot, module }).then(detection => {
-      if (!this.#disposed && this.#detectSeq.get(backend.id) === seq) {
+      // Invalidation retires the pending probe without superseding a scan still resolving its environment.
+      if (!this.#disposed && this.#detectSeq.get(backend.id) === seq && this.#detectPending.get(key) === pending) {
+        this.#channelLocations.delete(backend.id);
         this.#detected.set(backend.id, { at: Date.now(), cwd, locale, detection });
       }
       return detection;
@@ -862,10 +900,24 @@ export class AgentHub {
     this.#gateway?.notifyRouteChange(backendId);
   }
 
-  #installedOnDisk(id) {
+  #channelInstalled(id, commands) {
+    const cached = this.#channelLocations.get(id);
+    const now = Date.now();
+    if (cached && now - cached.at < DETECT_TTL_MS && cached.resolvedAt === this.#cliEnv.lastResolvedAt) return cached.installed;
+    const installed = this.#installedOnDisk(id, commands);
+    this.#channelLocations.set(id, { installed, at: now, resolvedAt: this.#cliEnv.lastResolvedAt });
+    return installed;
+  }
+
+  #installedOnDisk(id, commands) {
     if (id === 'claude' || id === 'codex' || id === 'acp:agy' || id === 'acp:pi') return this.#login.installed(id);
     const command = this.#cliPaths.getSync(id) ?? this.#specs.get(id)?.command;
     if (!command) return false;
+    if (!commands.has(command)) commands.set(command, this.#commandInstalled(command));
+    return commands.get(command);
+  }
+
+  #commandInstalled(command) {
     const env = this.#cliEnv.cachedEnv();
     if (typeof this.#vendor?.locateExecutable === 'function') {
       try { return Boolean(this.#vendor.locateExecutable(command, { env })); } catch { /* fall through */ }
@@ -873,8 +925,18 @@ export class AgentHub {
     return commandExistsOnPath(command, env);
   }
 
-  #targetView(id, backend, active, gatewayActive) {
-    const detection = this.#detected.get(id)?.detection;
+  #targetViews(ids, backends, active, gateway) {
+    this.#syncScanEnvironment();
+    const commands = new Map(); // ACP presets and custom targets can share an executable.
+    return ids.map(id => this.#targetView(id, backends.get(id), active[id] ?? null, gateway[id] === true, commands));
+  }
+
+  #targetView(id, backend, active, gatewayActive, commands) {
+    const cached = this.#detected.get(id);
+    const freshDetection = cached && Date.now() - cached.at < DETECT_TTL_MS
+      ? cached.detection
+      : null;
+    const installed = freshDetection ? freshDetection.installed : undefined;
     const oauth = detectOAuth(id, {
       dataDir: this.#dataDir(id),
       cachedStatus: id === 'acp:agy' ? this.#agyOauthStatus : undefined,
@@ -882,10 +944,10 @@ export class AgentHub {
     return {
       backend: id,
       label: backend.descriptor.label,
-      installed: detection?.installed ?? this.#installedOnDisk(id),
+      installed: installed ?? this.#channelInstalled(id, commands),
       mode: id === 'acp:pi' ? 'many' : 'one',
       active,
-      account: detection?.auth ?? 'unknown',
+      account: freshDetection?.auth ?? 'unknown',
       oauth: oauth.status,
       ...(oauth.detail ? { oauthDetail: oauth.detail } : {}),
       nativeProtocol: nativeProtocolOf(id),
@@ -960,7 +1022,7 @@ export class AgentHub {
       const { channels: rows, activeByBackend, gatewayByBackend } = await channels.snapshot(targetIds);
       return {
         channels: rows,
-        targets: targetIds.map(id => this.#targetView(id, backends.get(id), activeByBackend[id] ?? null, gatewayByBackend[id] === true)),
+        targets: this.#targetViews(targetIds, backends, activeByBackend, gatewayByBackend),
         gateway: this.gatewayStatus(),
       };
     });
@@ -1016,7 +1078,7 @@ export class AgentHub {
       return {
         channel: used.channel,
         channels: rows,
-        targets: targetIds.map(tid => this.#targetView(tid, backends.get(tid), activeByBackend[tid] ?? null, gatewayByBackend[tid] === true)),
+        targets: this.#targetViews(targetIds, backends, activeByBackend, gatewayByBackend),
         nowGateway,
       };
     });
@@ -1135,7 +1197,7 @@ export class AgentHub {
       installTimeoutMs: this.#installTimeoutMs,
       verify: async () => {
         this.#cliEnv.invalidate();
-        module.invalidateScanCache?.();
+        this.#invalidateScanCache();
         const envSnapshot = await this.#cliEnv.resolve({ refresh: true }).catch(() => undefined);
         return this.#probe(backend, this.#host(backend.id, process.cwd(), undefined, undefined, { envSnapshot }), { envSnapshot, module });
       },

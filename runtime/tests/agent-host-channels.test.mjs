@@ -44,7 +44,7 @@ export const ModelRuntime = { async create() { return {
 }; } };
 `;
 
-function fixture(t) {
+function fixture(t, locateExecutable = vendor.locateExecutable) {
   const root = mkdtempSync(join(tmpdir(), 'agent-channels-'));
   const bin = join(root, 'bin');
   const agentDir = join(root, 'pi');
@@ -57,13 +57,13 @@ function fixture(t) {
   writeFileSync(join(pkg, 'dist', 'index.js'), FAKE_SDK);
   if (process.platform === 'win32') writeFileSync(join(bin, 'pi.cmd'), '@exit /b 95\r\n');
   else symlinkSync(join(pkg, 'dist', 'bundle', 'cli.js'), join(bin, 'pi'));
-  const names = ['PATH', 'HOME', 'USERPROFILE', 'DSH_HOME', 'PI_CODING_AGENT_DIR'];
+  const names = ['PATH', 'HOME', 'USERPROFILE', 'DSH_HOME', 'PI_CODING_AGENT_DIR', 'CODEX_HOME'];
   const saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
-  Object.assign(process.env, { PATH: bin, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), DSH_HOME: join(root, 'dsh'), PI_CODING_AGENT_DIR: agentDir });
+  Object.assign(process.env, { PATH: bin, CODEX_HOME: root, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), DSH_HOME: join(root, 'dsh'), PI_CODING_AGENT_DIR: agentDir });
   const backend = id => ({ id, descriptor: { label: id }, async detect() { return { installed: true, auth: 'missing' }; } });
   const dataRoot = join(root, 'agents');
   const hub = new AgentHub({ dataRoot, load: async () => ({
-    ...vendor, claudeBackend: backend('claude'), codexBackend: backend('codex'),
+    ...vendor, locateExecutable, claudeBackend: backend('claude'), codexBackend: backend('codex'),
     ACP_PRESETS: [{ key: 'agy' }, { key: 'pi' }], createAcpBackend: spec => backend(`acp:${spec.key}`),
   }) });
   const commands = createAgentCommands(hub);
@@ -78,7 +78,7 @@ function fixture(t) {
   const json = file => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined);
   const native = id => json(join(dataRoot, 'backends', id.replace(':', '-'), id === 'acp:agy' ? 'api-keys.json' : 'channels.json'));
   return {
-    hub, native,
+    hub, native, bin, dataRoot,
     piAuth: () => json(join(agentDir, 'auth.json')) ?? {},
     piModels: () => json(join(agentDir, 'models.json'))?.providers ?? {},
     token: ref => vendor.fileChannelTokens().read(ref),
@@ -92,6 +92,48 @@ function fixture(t) {
 }
 
 const DEEPSEEK = { name: 'DeepSeek', endpoints: { anthropic: 'https://api.deepseek.com/anthropic', openai: 'https://api.deepseek.com/' }, models: ['deepseek-chat'] };
+
+test('concurrent channels locate each CLI once, including misses, while OAuth and PATH stay live', async t => {
+  const calls = [];
+  const { hub, bin } = fixture(t, command => { calls.push(command); });
+  const views = await Promise.all(Array.from({ length: 16 }, () => hub.channels()));
+  for (const view of views) assert.deepEqual(view, views[0]);
+  const codex = view => view.targets.find(target => target.backend === 'codex');
+  assert.equal(codex(views[0]).installed, false);
+  assert.equal(codex(views[0]).oauth, 'missing');
+  assert.equal(views[0].targets.find(target => target.backend === 'acp:pi').installed, true);
+  writeFileSync(join(process.env.CODEX_HOME, 'auth.json'), '{"fixture":true}');
+  assert.equal(codex(await hub.channels()).oauth, 'ok');
+  assert.deepEqual(calls.sort(), ['agy', 'claude', 'codex', 'pi']);
+
+  const other = join(bin, 'other');
+  mkdirSync(other);
+  writeFileSync(join(other, process.platform === 'win32' ? 'codex.exe' : 'codex'), '', { mode: 0o755 });
+  process.env.PATH = other;
+  assert.equal(codex(await hub.channels()).installed, true);
+  process.env.PATH = bin;
+  assert.equal(codex(await hub.channels()).installed, false);
+  assert.equal(calls.filter(cmd => cmd === 'codex').length, 3);
+});
+
+test('channels serializes native adoption, a route change and subsequent snapshots', async t => {
+  const { hub, dataRoot } = fixture(t);
+  await hub.channels();
+  await hub.saveApiKey('claude', { name: 'DeepSeek', baseUrl: DEEPSEEK.endpoints.anthropic, key: KEY, model: 'deepseek-chat' });
+  const store = join(dataRoot, 'model-channels.json');
+  assert.equal(existsSync(store), false);
+  const [before, , ...after] = await Promise.all([
+    hub.channels(), hub.useChannel('deepseek', 'claude', false),
+    ...Array.from({ length: 8 }, () => hub.channels()),
+  ]);
+  assert.deepEqual(JSON.parse(readFileSync(store, 'utf8')).channels.map(ch => ch.id), ['deepseek']);
+  const active = view => view.targets.find(target => target.backend === 'claude').active;
+  assert.equal(active(before), 'deepseek');
+  for (const view of after) {
+    assert.equal(active(view), null);
+    assert.deepEqual(view.channels.map(ch => ch.uses), [[]]);
+  }
+});
 
 test('a channel fits the agents its protocols reach; a one-route agent runs on it until it is turned off', async t => {
   const f = fixture(t);

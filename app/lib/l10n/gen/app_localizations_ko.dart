@@ -11252,6 +11252,27 @@ class L10nKo extends L10n {
   String get desktopClose => '닫기';
 
   @override
+  String get desktopTrayMemory => '창 메모리 관리';
+
+  @override
+  String get desktopTrayInstant => '즉시 복귀';
+
+  @override
+  String get desktopTraySmart => '자동 해제 · 10분';
+
+  @override
+  String get desktopTrayEco => '메모리 절약';
+
+  @override
+  String get desktopTrayInstantDescription => '창을 메모리에 유지해 즉시 다시 열 수 있습니다.';
+
+  @override
+  String get desktopTraySmartDescription => '트레이로 숨긴 지 10분 후에 창 메모리를 해제합니다.';
+
+  @override
+  String get desktopTrayEcoDescription => '창 메모리를 즉시 해제합니다. 다시 열 때 시간이 조금 더 걸립니다.';
+
+  @override
   String get desktopRecent => '최근';
 
   @override
@@ -30635,6 +30656,9 @@ class L10nKo extends L10n {
   String stateAttachmentFileLimit(String name) {
     return '파일 \'$name\'이(가) 200 MB를 초과해요';
   }
+
+  @override
+  String get stateDraftAttachmentLimit => '모든 초안에 첨부 파일을 최대 128개, 총 400 MB까지 보관할 수 있어요. 일부를 보내거나 삭제한 후 추가하세요.';
 
   @override
   String get stateAttachmentTotalLimit => '전체 첨부 파일 크기가 400 MB를 초과해요';

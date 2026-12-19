@@ -3,12 +3,12 @@
 #include <ole2.h>
 #include <windows.h>
 
-#include <functional>
 #include <string>
 
 #include "firewall_elevation.h"
 #include "flutter_window.h"
 #include "render_config.h"
+#include "tray_ipc.h"
 #include "utils.h"
 
 namespace {
@@ -27,35 +27,12 @@ std::wstring ReadEnvVar(const wchar_t* name) {
   return value;
 }
 
-// One window per user profile: a second start brings the first one forward (from the
-// tray too) instead of opening another. The profile is part of the name so a copy run
-// on a throwaway APPDATA, as the tests do, is its own app.
-HANDLE AcquireSingleInstance(const std::wstring& appdata) {
-  std::wstring name =
-      L"Local\\DshGoDesktop-" + std::to_wstring(std::hash<std::wstring>{}(appdata));
-  HANDLE mutex = ::CreateMutexW(nullptr, TRUE, name.c_str());
-  if (mutex != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-    ::CloseHandle(mutex);
-    return nullptr;
-  }
-  return mutex;
-}
-
-void BringFirstWindowForward() {
-  HWND window = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"DSH Go");
-  if (window == nullptr) return;
-  // Hidden to the tray, minimised or behind: show, restore, then ask for the foreground.
-  ::ShowWindow(window, ::IsIconic(window) ? SW_RESTORE : SW_SHOW);
-  ::SetForegroundWindow(window);
-}
-
 }  // namespace
 
-int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
-                      _In_ wchar_t *command_line, _In_ int show_command) {
+int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*, _In_ int) {
   // Elevated firewall helper mode: runs before single-instance locking and
   // Flutter initialization so it never touches APPDATA or opens a window.
-  if (std::optional<int> exit_code = firewall::MaybeRunHelper()) {
+  if (std::optional<int> exit_code = firewall::MaybeRunHelper(GetExecutablePath())) {
     return *exit_code;
   }
 
@@ -70,15 +47,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // During a controlled render-mode switch or fallback restart, wait for the
   // exiting instance to release its single-instance mutex before acquiring it.
-  if (render_resolution.wait_pid != 0) {
-    render_config::WaitForProcessExit(render_resolution.wait_pid);
+  if (!render_config::WaitForProcessExit(render_resolution.wait_pid)) {
+    render_config::AppendDiagEvent(diag_path, "previous_instance=still_running");
   }
-
-  HANDLE instance_mutex = AcquireSingleInstance(appdata);
-  if (instance_mutex == nullptr) {
-    BringFirstWindowForward();
-    return EXIT_SUCCESS;
+  HANDLE instance_mutex = nullptr;
+  if (!tray_ipc::AcquireOrForward(&instance_mutex)) {
+    render_config::AppendDiagEvent(diag_path, "instance_handoff=failed");
+    return EXIT_FAILURE;
   }
+  if (!instance_mutex) return EXIT_SUCCESS;
 
   // Must run before FlutterViewController initializes ANGLE so software
   // fallback (ANGLE_DEFAULT_PLATFORM=swiftshader) takes effect on EGL init.
@@ -135,6 +112,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       }
       exit_code = EXIT_FAILURE;
     } else {
+      tray_ipc::SetDiscoverable(window.GetHandle(), true);
       window.SetQuitOnClose(true);
 
       ::MSG msg;

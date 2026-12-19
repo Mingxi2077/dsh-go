@@ -15,6 +15,7 @@ import '../usage/usage_stats.dart';
 import 'attachments.dart';
 import 'chat_error_text.dart';
 import 'connection_state.dart';
+import 'draft_store.dart';
 import 'hosts_state.dart';
 import 'models_state.dart';
 import 'notify_state.dart' show appForegroundProvider, callChatProvider, chatAlertsProvider;
@@ -2268,6 +2269,26 @@ class ChatController extends Notifier<ChatState> {
     }
   }
 
+  /// Commit the bytes to the original session before returning to a screen
+  /// which may now be showing a different conversation.
+  Future<bool> withdrawToDraft(PendingPrompt prompt, DraftStore drafts, void Function() onLimit) async {
+    if (prompt.attachments.isEmpty) return withdrawQueued(prompt);
+    final release = drafts.reserveAttachments(sessionId, prompt.attachments);
+    if (release == null) {
+      onLimit();
+      return false;
+    }
+    final owner = ref;
+    final host = ref.read(activeHostProvider);
+    try {
+      if (!await withdrawQueued(prompt) || !owner.mounted || ref.read(activeHostProvider) != host) return false;
+      // A confirmed deletion tombstones the draft even if this controller is still mounted.
+      return drafts.restoreReserved(sessionId);
+    } finally {
+      release();
+    }
+  }
+
   /// Takes a prompt back out of the inbox before the agent reads it; the
   /// caller puts its text and attachments back into the composer.
   Future<bool> withdrawQueued(PendingPrompt prompt) async {
@@ -2290,9 +2311,12 @@ class ChatController extends Notifier<ChatState> {
       _showError(chatError(e, action: appL10n.stateChatUndoFailed));
       return false;
     }
-    if (!_currentOperation(operation)) return false;
-    _pending = List.unmodifiable(_pending.where((p) => p.requestId != prompt.requestId));
-    _publish();
+    // A fresh follow owns live state, but it cannot revoke the Host's removal receipt.
+    if (!operation.ref.mounted || !identical(_client, client)) return false;
+    if (_currentOperation(operation)) {
+      _pending = List.unmodifiable(_pending.where((p) => p.requestId != prompt.requestId));
+      _publish();
+    }
     return true;
   }
 

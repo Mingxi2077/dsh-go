@@ -429,9 +429,23 @@ void main() {
       await _settle(tester, 5);
       expect(find.text('关闭窗口时收进托盘'), findsOneWidget);
       expect(DesktopWindow.instance.closeToTray.value, isTrue);
+      final mode = find.byKey(const ValueKey('settings-tray-close-mode'));
+      expect(mode, findsNothing);
+      DesktopWindow.instance.standaloneTray.value = true;
+      await _settle(tester, 5);
+      await tester.ensureVisible(mode);
+      await _settle(tester, 5);
+      expect(find.text('智能释放 · 10 分钟'), findsOneWidget);
+      await tester.tap(find.text('极致省内存'));
+      await _settle(tester, 5);
+      expect(DesktopWindow.instance.trayCloseMode.value, TrayCloseMode.eco);
+      await tester.ensureVisible(closeToTray);
+      await tester.drag(scrollable, const Offset(0, 180));
+      await _settle(tester, 5);
       await tester.tap(closeToTray);
       await _settle(tester, 10);
       expect(DesktopWindow.instance.closeToTray.value, isFalse);
+      expect(mode, findsNothing);
 
       // Open InterfacePage and check mobile-only rows are absent while desktop rows remain.
       await tester.scrollUntilVisible(find.text('界面'), -250, scrollable: scrollable);

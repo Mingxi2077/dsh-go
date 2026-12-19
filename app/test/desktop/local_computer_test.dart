@@ -12,6 +12,7 @@ import 'dart:typed_data';
 import 'package:dsh_app/desktop/dsh_presence.dart';
 import 'package:dsh_app/desktop/local_computer.dart';
 import 'package:dsh_app/desktop/this_computer.dart';
+import 'package:dsh_app/desktop/window.dart';
 import 'package:dsh_app/desktop/windows_firewall.dart';
 import 'package:dsh_app/remote/computer/computer_link.dart';
 import 'package:dsh_app/remote/link_status.dart';
@@ -21,6 +22,7 @@ import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_app/state/hosts_state.dart' show HostRef, activeHostProvider;
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -57,6 +59,7 @@ class _StoppableHost extends LocalHost {
   final AgentHostPlace up;
   var ensures = 0;
   var stops = 0;
+  Completer<bool>? stopResult;
 
   @override
   Future<AgentHostPlace> ensure() async {
@@ -65,8 +68,10 @@ class _StoppableHost extends LocalHost {
   }
 
   @override
-  Future<void> stop({Duration timeout = const Duration(milliseconds: 1500)}) async {
+  Future<bool> stop({Duration timeout = const Duration(milliseconds: 1500)}) async {
     stops++;
+    if (stopResult case final result?) return result.future;
+    return true;
   }
 }
 
@@ -133,8 +138,7 @@ void main() {
     addTearDown(() => home.deleteSync());
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
-    final host = _RestartingHost(home, AgentHostPlace(port: server.port, token: 'test'))
-      ..attempts = failFirst ? 1 : 0;
+    final host = _RestartingHost(home, AgentHostPlace(port: server.port, token: 'test'))..attempts = failFirst ? 1 : 0;
     final actions = <String>[];
     server.listen((request) async {
       final response = request.response;
@@ -322,11 +326,7 @@ void main() {
       );
       place.data.createSync(recursive: true);
       File('${place.data.path}/host.json').writeAsStringSync(jsonEncode(hostJson));
-      final host = LocalHost(
-        place: place,
-        packageId: '2.1.0+1',
-        loadPackage: () => throw StateError('unused'),
-      );
+      final host = LocalHost(place: place, packageId: '2.1.0+1', loadPackage: () => throw StateError('unused'));
       final elevated = <String?>[];
       final container = ProviderContainer(
         overrides: [
@@ -408,6 +408,18 @@ void main() {
     expect((await connection.agentHostService()).build, isNotNull);
   }, skip: skip);
 
+  test('cancelled Quit releases the local Host startup latch', () async {
+    final host = RealHost.hostIn(home);
+    addTearDown(() => discard(host));
+    await host.ensure();
+    expect(await host.stopForQuit(), isTrue);
+    host.resumeAfterCancelledQuit();
+    final restarted = await host.ensure();
+    final connection = restarted.connection(Uri(scheme: 'http', host: '127.0.0.1', port: restarted.port));
+    addTearDown(connection.close);
+    expect((await connection.agentHostService()).build, isNotNull);
+  }, skip: skip);
+
   test('a newer app brings its version over, and the same one is left alone', () async {
     final first = RealHost.hostIn(home, id: '2.0.0+1');
     addTearDown(() => discard(first));
@@ -479,7 +491,9 @@ void main() {
       queries.add(request.uri.queryParameters);
       request.response.statusCode = 200;
       request.response.headers.contentType = ContentType.json;
-      request.response.write(jsonEncode({'v': 1, 'version': '0.1.0', 'build': 'h1', 'startedAt': 1, 'restarting': false}));
+      request.response.write(
+        jsonEncode({'v': 1, 'version': '0.1.0', 'build': 'h1', 'startedAt': 1, 'restarting': false}),
+      );
       await request.response.close();
     });
 
@@ -491,9 +505,8 @@ void main() {
       }),
     );
     place.data.createSync(recursive: true);
-    File('${place.data.path}/host.json').writeAsStringSync(
-      jsonEncode({'url': 'http://127.0.0.1:${server.port}', 'token': 'tok-1'}),
-    );
+    File('${place.data.path}/host.json')
+        .writeAsStringSync(jsonEncode({'url': 'http://127.0.0.1:${server.port}', 'token': 'tok-1'}));
     addTearDown(() {
       if (home.existsSync()) home.deleteSync(recursive: true);
     });
@@ -534,9 +547,8 @@ void main() {
       }),
     );
     place.data.createSync(recursive: true);
-    File('${place.data.path}/host.json').writeAsStringSync(
-      jsonEncode({'url': 'http://127.0.0.1:${server.port}', 'token': 'tok-stop'}),
-    );
+    File('${place.data.path}/host.json')
+        .writeAsStringSync(jsonEncode({'url': 'http://127.0.0.1:${server.port}', 'token': 'tok-stop'}));
 
     server.listen((request) async {
       final body = await utf8.decoder.bind(request).join();
@@ -588,6 +600,144 @@ void main() {
     hostFile.writeAsStringSync(jsonEncode({'url': 'http://127.0.0.1:$deadPort', 'token': 'tok-dead'}));
     await host.stop(timeout: const Duration(milliseconds: 500));
   });
+
+  for (final timedOut in [true, false]) {
+    test('in-flight start child is reaped on ${timedOut ? 'timeout' : 'quit'}', () async {
+      addTearDown(() => home.deleteSync(recursive: true));
+      final place = RealHost.placeIn(home);
+      final root = '${place.root.path}/host';
+      Directory('$root/versions/slow/bin').createSync(recursive: true);
+      File('$root/state.json').writeAsStringSync(
+        jsonEncode({
+          'current': {'id': '2.0.0+1', 'hash': 'slow'},
+        }),
+      );
+      File('$root/run.mjs').createSync();
+      File(
+        '$root/versions/slow/bin/dsh-go-agents.js',
+      ).writeAsStringSync("require('fs').writeFileSync('started', String(process.pid)); setTimeout(() => {}, 30000);");
+      final host = LocalHost(
+        place: place,
+        packageId: '2.0.0+1',
+        loadPackage: () => throw StateError('unused'),
+        startTimeout: Duration(seconds: timedOut ? 2 : 75),
+      );
+      final starting = expectLater(
+        host.ensure(),
+        throwsA(timedOut ? isA<TimeoutException>() : isA<LocalHostException>()),
+      );
+      final marker = File('${place.root.path}/started');
+      await _until(marker.existsSync);
+      if (!timedOut) expect(await host.stopForQuit(), isTrue);
+      await starting;
+      expect(host.hasStartupChild, isFalse);
+    }, skip: skip);
+  }
+
+  test('quit refuses success while the bundled supervisor remains', () async {
+    addTearDown(() => home.deleteSync(recursive: true));
+    final host = LocalHost(
+      place: LocalHostPlace(home: home),
+      loadPackage: () => throw StateError('unused'),
+      verifyStopped: () async => false,
+    );
+    expect(await host.stopForQuit(), isFalse);
+  });
+
+  for (final own in [true, false]) {
+    test('quit checks bundled node ownership with mixed Windows path separators (own: $own)', () async {
+      addTearDown(() => home.deleteSync(recursive: true));
+      final bundled = '${home.path}/our/data/node/node.exe';
+      final place = LocalHostPlace(home: home, bundledNode: bundled);
+      final host = LocalHost(place: place, loadPackage: () => throw StateError('unused'));
+      final dir = Directory('${place.root.path}/host')..createSync(recursive: true);
+      File('${dir.path}/state.json').writeAsStringSync(
+        jsonEncode({
+          'current': {'id': '2.1.1+1', 'hash': 'h1'},
+        }),
+      );
+      place.data.createSync(recursive: true);
+      final path = own ? bundled : '${home.path}/other/data/node/node.exe';
+      final program = Platform.isWindows ? path.replaceAll('/', r'\').toUpperCase() : path;
+      File('${place.data.path}/host.json').writeAsStringSync(jsonEncode({'program': program}));
+      await host.stopForQuit();
+      expect(File('${dir.path}/stop').existsSync(), own);
+    });
+  }
+
+  Future<void> checkCancelledQuit({required bool timeout}) async {
+    addTearDown(() => home.deleteSync());
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final host = _StoppableHost(home, AgentHostPlace(port: server.port, token: 'test'));
+    server.listen((request) {
+      request.response
+        ..bufferOutput = false
+        ..write('data: {"id":"a","name":"desk"}\n\n');
+    });
+    final container = ProviderContainer(overrides: [localHostProvider.overrideWithValue(host)]);
+    addTearDown(container.dispose);
+    final controller = container.read(localComputerProvider.notifier);
+    ThisComputerPhase phase() => container.read(localComputerProvider).phase;
+    await _until(() => phase() == ThisComputerPhase.ready);
+    final first = controller.connection;
+    // Installing the channel mock must not replace this suite's loopback HTTP client.
+    final http = HttpOverrides.current;
+    final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+    HttpOverrides.global = http;
+    const native = MethodChannel('dsh/windows');
+    const manager = MethodChannel('window_manager');
+    final window = DesktopWindow.instance;
+    addTearDown(() {
+      window.debugReset();
+      messenger.setMockMethodCallHandler(native, null);
+      messenger.setMockMethodCallHandler(manager, null);
+    });
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(native, (call) async {
+      calls.add(call.method);
+      if (call.method == 'trayInit') return 'standalone';
+      return call.method != 'trayDestroy';
+    });
+    messenger.setMockMethodCallHandler(manager, (call) async => false);
+    window.debugUseNativeWindowsTray = true;
+    window.debugExit = (_) => fail('Quit was cancelled');
+    if (timeout) {
+      host.stopResult = Completer<bool>();
+      window.debugBeforeQuitTimeout = Duration.zero;
+    }
+    window.onBeforeQuit = controller.stopForQuit;
+    window.onQuitCancelled = controller.resumeAfterCancelledQuit;
+    await window.debugInitTray();
+    await window.quit();
+    if (timeout) {
+      expect(calls, containsAllInOrder(['trayQuitBegin', 'trayQuitCancel']));
+      expect(calls, isNot(contains('trayDestroy')));
+      await controller.retry();
+      expect(host.ensures, 1);
+      host.stopResult!.complete(true);
+      await pumpEventQueue();
+    } else {
+      expect(calls, containsAllInOrder(['trayQuitBegin', 'trayDestroy', 'trayQuitCancel']));
+    }
+    expect(host.stops, 1);
+    expect(phase(), ThisComputerPhase.failed);
+    expect(controller.hostKey, isNull);
+    expect(controller.connection, isNull);
+    await expectLater(controller.place(), throwsA(isA<LocalHostException>()));
+    unawaited(controller.retry());
+    expect(host.ensures, greaterThan(1));
+    await _until(() => phase() == ThisComputerPhase.ready);
+    expect(controller.connection, isNotNull);
+    expect(controller.connection, isNot(same(first)));
+    expect(await controller.stopForQuit(), isTrue);
+    await controller.retry();
+    expect(host.ensures, 2);
+    expect(controller.connection, isNull);
+  }
+
+  test('Hot Quit cancellation after Host stop allows a fresh gateway watch', () => checkCancelledQuit(timeout: false));
+  test('late Host stop after Quit timeout allows a fresh gateway watch', () => checkCancelledQuit(timeout: true));
 
   test('stopForQuit cancels gateway watch, stops host, and prevents retry restarts', () async {
     addTearDown(() {

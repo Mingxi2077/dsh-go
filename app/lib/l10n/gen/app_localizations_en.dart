@@ -11744,6 +11744,27 @@ class L10nEn extends L10n {
   String get desktopClose => 'Close';
 
   @override
+  String get desktopTrayMemory => 'Window memory';
+
+  @override
+  String get desktopTrayInstant => 'Instant resume';
+
+  @override
+  String get desktopTraySmart => 'Smart · 10 min';
+
+  @override
+  String get desktopTrayEco => 'Save memory';
+
+  @override
+  String get desktopTrayInstantDescription => 'Keep the window in memory so it reopens instantly.';
+
+  @override
+  String get desktopTraySmartDescription => 'Release window memory after 10 minutes in the tray.';
+
+  @override
+  String get desktopTrayEcoDescription => 'Release window memory immediately. Reopening takes longer.';
+
+  @override
   String get desktopRecent => 'Recent';
 
   @override
@@ -31979,6 +32000,10 @@ class L10nEn extends L10n {
   String stateAttachmentFileLimit(String name) {
     return 'File “$name” exceeds 200 MB';
   }
+
+  @override
+  String get stateDraftAttachmentLimit =>
+      'Drafts can hold up to 128 attachments or 400 MB in total. Send or remove some before adding more.';
 
   @override
   String get stateAttachmentTotalLimit => 'Attachments exceed 400 MB in total';

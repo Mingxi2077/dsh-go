@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/account_state.dart' show accountBrowserProvider;
 import '../../state/app_foreground.dart';
+import '../../state/draft_store.dart';
 import '../../state/subscriptions_state.dart';
 import '../common/app_sheet.dart';
 import '../common/field_paste.dart';
@@ -59,6 +60,7 @@ class SubscriptionLoginSheet extends ConsumerStatefulWidget {
 }
 
 class _SubscriptionLoginSheetState extends ConsumerState<SubscriptionLoginSheet> {
+  late final VoidCallback _unwatchLogin;
   LoginSession? _session;
   final _answer = TextEditingController();
 
@@ -74,6 +76,7 @@ class _SubscriptionLoginSheetState extends ConsumerState<SubscriptionLoginSheet>
   @override
   void initState() {
     super.initState();
+    _unwatchLogin = ref.read(draftStoreProvider.notifier).watchUiTask(() => true);
     final backend = ref.read(subscriptionBackendProvider);
     if (backend == null) return;
     final session = LoginSession(
@@ -88,6 +91,7 @@ class _SubscriptionLoginSheetState extends ConsumerState<SubscriptionLoginSheet>
 
   @override
   void dispose() {
+    _unwatchLogin();
     _copiedTimer?.cancel();
     _doneTimer?.cancel();
     _session

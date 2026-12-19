@@ -475,6 +475,7 @@
       }
     }
   },
+  "stateDraftAttachmentLimit": "所有草稿合计最多保留 128 个附件、400 MB。请先发送或移除部分附件。",
   "stateAttachmentTotalLimit": "附件总大小超过 400 MB",
   "stateBotFinished": "{name} 完成了工作",
   "@stateBotFinished": {

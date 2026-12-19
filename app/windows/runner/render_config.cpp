@@ -403,16 +403,14 @@ bool ApplyEnvironment(const Resolution& resolution) {
   return true;
 }
 
-void WaitForProcessExit(DWORD pid, DWORD timeout_ms) {
-  if (pid == 0 || pid == ::GetCurrentProcessId()) {
-    return;
-  }
+bool WaitForProcessExit(DWORD pid, DWORD timeout_ms) {
+  if (!pid) return true;
+  if (pid == ::GetCurrentProcessId()) return false;
   HANDLE proc = ::OpenProcess(SYNCHRONIZE, FALSE, pid);
-  if (proc == nullptr) {
-    return;
-  }
-  ::WaitForSingleObject(proc, timeout_ms);
+  if (!proc) return ::GetLastError() == ERROR_INVALID_PARAMETER;
+  const bool exited = ::WaitForSingleObject(proc, timeout_ms) == WAIT_OBJECT_0;
   ::CloseHandle(proc);
+  return exited;
 }
 
 std::wstring BuildRelaunchCommandLine(const std::wstring& exe_path,
@@ -422,11 +420,7 @@ std::wstring BuildRelaunchCommandLine(const std::wstring& exe_path,
   if (software_fallback_retry) {
     cmd += L" --software-render --render-fallback-retry";
   }
-  if (wait_pid != 0) {
-    cmd += L" --wait-pid ";
-    cmd += std::to_wstring(wait_pid);
-  }
-  return cmd;
+  return cmd + WaitPidArgument(wait_pid);
 }
 
 bool RelaunchSelf(const std::wstring& exe_path,

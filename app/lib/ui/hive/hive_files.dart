@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/attachments.dart';
+import '../../state/draft_store.dart';
 import '../common/app_sheet.dart';
 import '../common/expand_reveal.dart';
 import '../common/pressable.dart';
@@ -114,7 +115,7 @@ class HiveAttachKey extends ConsumerWidget {
     return Tooltip(
       message: context.l10n.hiveFilesAdd,
       child: Pressable(
-        onTap: () => unawaited(_pick(context, ref)),
+        onTap: () => unawaited(ref.read(draftStoreProvider.notifier).editing(() => _pick(context, ref))),
         semanticLabel: context.l10n.hiveFilesAdd,
         child: SizedBox.square(
           dimension: size,

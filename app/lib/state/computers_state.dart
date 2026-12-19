@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../remote/relay/webrtc_peer.dart';
 import 'android_features.dart';
+import 'draft_store.dart';
 import 'hosts_state.dart';
 
 @immutable
@@ -271,6 +272,7 @@ class ComputersController extends Notifier<ComputersState> {
       ],
       bumpRelayRevisionId: relayOrTokenChanged ? id : null,
     );
+    ref.read(draftStoreProvider.notifier).allowHost(DraftStore.agentPrefix(HostKind.computer.name, id));
     return computer;
   }
 
@@ -376,6 +378,7 @@ class ComputersController extends Notifier<ComputersState> {
       removeRelayRevisionId: id,
     );
     await ref.read(secretStoreProvider).delete(relayTokenKey(id));
+    ref.read(draftStoreProvider.notifier).removeByPrefix(DraftStore.agentPrefix(HostKind.computer.name, id));
     unawaited(ref.read(activeHostProvider.notifier).forget((host) => host == HostRef.computer(id)));
   }
 }

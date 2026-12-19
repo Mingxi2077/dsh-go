@@ -17,6 +17,7 @@ add_executable(${BINARY_NAME} WIN32
   "windows_drop.cpp"
   "windows_installer.cpp"
   "windows_tray.cpp"
+  "tray_ipc.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
   "runner.exe.manifest"
@@ -42,5 +43,13 @@ target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE "advapi32.lib" "dwmapi.lib" "ole32.lib" "shell32.lib" "windowscodecs.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
-# Run the Flutter tool portions of the build. This must not be removed.
-add_dependencies(${BINARY_NAME} flutter_assemble)
+# The tray must run independently of Flutter and its runtime DLLs.
+add_executable(dsh_go_tray WIN32
+  "tray_main.cpp" "tray_ipc.cpp" "windows_tray.cpp" "tray.rc" "runner.exe.manifest"
+)
+apply_standard_settings(dsh_go_tray)
+set_property(TARGET dsh_go_tray PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_compile_definitions(dsh_go_tray PRIVATE NOMINMAX)
+target_include_directories(dsh_go_tray PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(dsh_go_tray PRIVATE advapi32 shell32 user32)
+add_dependencies(${BINARY_NAME} flutter_assemble dsh_go_tray)

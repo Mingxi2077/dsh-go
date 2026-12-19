@@ -83,7 +83,11 @@ bool WriteSavedMode(const std::wstring& config_path, SavedMode mode);
 bool ApplyEnvironment(const Resolution& resolution);
 
 // Waits bounded time for a previous instance to exit during controlled self-restart.
-void WaitForProcessExit(DWORD pid, DWORD timeout_ms = 10000);
+bool WaitForProcessExit(DWORD pid, DWORD timeout_ms = 10000);
+
+inline std::wstring WaitPidArgument(DWORD pid) {
+  return pid ? L" --wait-pid " + std::to_wstring(pid) : L"";
+}
 
 // Builds a properly quoted command line for controlled self-relaunch.
 std::wstring BuildRelaunchCommandLine(const std::wstring& exe_path,

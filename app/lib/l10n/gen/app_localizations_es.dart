@@ -11888,6 +11888,29 @@ class L10nEs extends L10n {
   String get desktopClose => 'Cerrar';
 
   @override
+  String get desktopTrayMemory => 'Memoria de la ventana';
+
+  @override
+  String get desktopTrayInstant => 'Volver al instante';
+
+  @override
+  String get desktopTraySmart => 'Auto · 10 min';
+
+  @override
+  String get desktopTrayEco => 'Ahorrar memoria';
+
+  @override
+  String get desktopTrayInstantDescription => 'Mantén la ventana en memoria para volver a abrirla al instante.';
+
+  @override
+  String get desktopTraySmartDescription =>
+      'La memoria de la ventana se libera tras 10 minutos en la bandeja del sistema.';
+
+  @override
+  String get desktopTrayEcoDescription =>
+      'La memoria de la ventana se libera de inmediato. Volver a abrirla lleva más tiempo.';
+
+  @override
   String get desktopRecent => 'Recientes';
 
   @override
@@ -32373,6 +32396,10 @@ class L10nEs extends L10n {
   String stateAttachmentFileLimit(String name) {
     return 'El archivo \"$name\" supera los 200 MB';
   }
+
+  @override
+  String get stateDraftAttachmentLimit =>
+      'Los borradores admiten hasta 128 adjuntos y 400 MB en total. Envía o elimina algunos antes de añadir más.';
 
   @override
   String get stateAttachmentTotalLimit => 'El tamaño total de los adjuntos supera los 400 MB';

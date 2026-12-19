@@ -336,6 +336,7 @@
   "stateAttachmentEmpty": "'{name}' 파일이 비어 있어요",
   "stateAttachmentImageLimit": "이미지 '{name}'이(가) 20 MB를 초과해요",
   "stateAttachmentFileLimit": "파일 '{name}'이(가) 200 MB를 초과해요",
+  "stateDraftAttachmentLimit": "모든 초안에 첨부 파일을 최대 128개, 총 400 MB까지 보관할 수 있어요. 일부를 보내거나 삭제한 후 추가하세요.",
   "stateAttachmentTotalLimit": "전체 첨부 파일 크기가 400 MB를 초과해요",
   "stateBotFinished": "{name}의 작업이 끝났어요",
   "stateBotQuestion": "{name}의 질문: {text}",

@@ -7,7 +7,7 @@
 import 'dart:async';
 
 import 'package:dsh_client/dsh_client.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -454,6 +454,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _input.addListener(_updateSlashDraft);
     _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
     _input.addListener(_saveDraft);
+    // Another screen can finish a withdrawal for this session before our next keystroke.
+    ref.listenManual(draftStoreProvider, (_, next) {
+      if (_draftKey == 'new') return; // Creation clears 'new' before migrating the local files.
+      final files = next.drafts[_draftKey]?.attachments ?? const <DraftAttachment>[];
+      if (listEquals(_drafts, files)) return;
+      setState(() {
+        _drafts = files;
+        _sendToolbar = null;
+      });
+    });
     ref.listenManual(currentSessionProvider, (previous, next) {
       // Another conversation: nothing of this one is read aloud any more.
       ref.read(readAloudProvider.notifier).stop();
@@ -717,6 +727,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         ),
         model: ref.read(pendingModelProvider),
       );
+      _draftStore.clear('new');
       _draftKey = sessionId;
       _saveDraft();
       if (!ownsCreation() || _draftKey != sessionId) return null;
@@ -726,7 +737,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       ref.read(composerQuoteProvider.notifier).move('new', sessionId);
       ref.read(generateModeProvider.notifier).move('new', sessionId);
       if (!ownsCreation() || _draftKey != sessionId) return null;
-      _draftStore.clear('new');
       if (preset != null || !setup.isEmpty) {
         if (!ownsCreation()) return null;
         // The picks move to the session: the preset came with it, the rest
@@ -796,7 +806,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
   }
 
-  Future<void> _send({SendMode mode = SendMode.now}) async {
+  Future<void> _send({SendMode mode = SendMode.now}) => _draftStore.editing(() => _sendDraft(mode), sending: _drafts);
+
+  Future<void> _sendDraft(SendMode mode) async {
     _dismissSendToolbar();
     // The `@` picker is open on a typed name: sending picks its marked row.
     if (_mentions.pickHighlighted()) return;
@@ -1115,7 +1127,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
           request: request,
           filesAllowed: canStageFiles(ref.read(activeConnectionProvider).value, ref.read(activeHostProvider)),
         );
-        setState(() => _drafts = merged.attachments);
+        final admitted = _draftStore.admits(_draftKey, merged.attachments);
+        if (admitted) setState(() => _drafts = merged.attachments);
         _compose(merged.text, quoteChip: false, focus: !request.voice);
         _saveDraft();
         if (request.voice) {
@@ -1123,7 +1136,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
           _focus.unfocus();
           unawaited(_voice.start());
         }
-        if (merged.problem ?? request.note case final line?) {
+        if ((admitted ? merged.problem ?? request.note : appL10n.stateDraftAttachmentLimit) case final line?) {
           showComposerToast(context, line, composerHeight: _edges.veilHeight.value + ChatLayout.overlap);
         }
       }
@@ -1223,37 +1236,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     if (sessionId == null) return;
     final client = ref.read(activeConnectionProvider).value?.client;
     if (client == null) return;
+    final host = ref.read(activeHostProvider);
     final generation = client.mux.generation;
     final readyNumber = client.mux.lastReadyGenerationNumber;
-    final ok = await ref.read(chatProvider(sessionId).notifier).withdrawQueued(prompt);
-    if (!ok ||
-        !mounted ||
-        !_sameConnection(client, generation) ||
-        client.mux.lastReadyGenerationNumber != readyNumber) {
-      return;
-    }
-    if (_draftKey != sessionId) {
-      // The queue removal succeeded, but its text still belongs to that chat.
-      // Preserve an existing draft as a whole, including its quote.
-      if (ref.read(draftStoreProvider).drafts[sessionId] == null) {
-        _giveBackLost(sessionId, [prompt]);
+    final ok = await ref
+        .read(chatProvider(sessionId).notifier)
+        .withdrawToDraft(prompt, _draftStore, () => showBriefNotice(context, appL10n.stateDraftAttachmentLimit));
+    if (!ok || !mounted || ref.read(activeHostProvider) != host) return;
+    if (!identical(ref.read(activeConnectionProvider).value?.client, client)) return;
+    final draft = ref.read(draftStoreProvider).drafts[sessionId];
+    final visible = _draftKey == sessionId;
+    if (prompt.attachments.isNotEmpty && draft == null) return;
+    if (!identical(client.mux.generation, generation) || client.mux.lastReadyGenerationNumber != readyNumber) return;
+    final restoreText =
+        prompt.text.isNotEmpty && (draft?.text ?? '').trim().isEmpty && (!visible || _input.text.trim().isEmpty);
+    final (:quote, :body) = splitQuote(prompt.text);
+    if (restoreText) {
+      if (!_draftStore.save(sessionId, body, draft?.attachments ?? const [])) {
+        throw StateError('Could not restore withdrawn message text');
       }
-      return;
-    }
-    var restored = false;
-    if (_input.text.trim().isEmpty && prompt.text.isNotEmpty) {
-      final (:quote, :body) = splitQuote(prompt.text);
       if (quote != null && ref.read(composerQuoteProvider)[sessionId] == null) {
         ref.read(composerQuoteProvider.notifier).set(sessionId, quote);
       }
-      _input.text = quote == null ? prompt.text : body;
-      restored = true;
     }
-    if (_drafts.isEmpty && prompt.attachments.isNotEmpty) {
-      setState(() => _drafts = prompt.attachments);
-      _saveDraft();
-      restored = true;
-    }
+    if (!visible) return;
+    if (restoreText) _input.text = body;
+    final restored = restoreText || prompt.attachments.isNotEmpty;
     if (restored) _focus.requestFocus();
     showBriefNotice(context, restored ? appL10n.chatWithdrawnEditable : appL10n.chatWithdrawn);
   }
@@ -1261,7 +1269,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   // ---------------------------------------------------------------------------
   // 附件
 
-  Future<void> _attach() async {
+  Future<void> _attach() => _draftStore.editing(_attachDraft);
+
+  Future<void> _attachDraft() async {
     final room = maxAttachments - _drafts.length;
     final client = ref.read(activeConnectionProvider).value?.client;
     // A draft or connection that changes away and back still retires this pick.
@@ -1354,7 +1364,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   /// Desktop Ctrl/Cmd+V or right-click Paste: reads clipboard files or image.
   /// Returns `false` when clipboard has no attachment so plain text pastes.
-  Future<bool> _pasteDesktop() async {
+  Future<bool> _pasteDesktop() => _draftStore.editing(_pasteDesktopDraft);
+
+  Future<bool> _pasteDesktopDraft() async {
     final connection = ref.read(activeConnectionProvider).value;
     final host = ref.read(activeHostProvider);
     final client = connection?.client;
@@ -1390,7 +1402,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   }
 
   /// Files dropped onto the desktop chat window from Explorer.
-  Future<void> _dropFiles(List<String> paths) async {
+  Future<void> _dropFiles(List<String> paths) => _draftStore.editing(() => _dropFilesDraft(paths));
+
+  Future<void> _dropFilesDraft(List<String> paths) async {
     if (paths.isEmpty) return;
     final connection = ref.read(activeConnectionProvider).value;
     final host = ref.read(activeHostProvider);
@@ -1426,6 +1440,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
 
   void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
     final (:ok, problem: said) = admitDrafts(_drafts, picked, problem: problem);
+    if (ok.isNotEmpty && !_draftStore.admits(_draftKey, [..._drafts, ...ok])) {
+      showBriefNotice(context, appL10n.stateDraftAttachmentLimit);
+      return;
+    }
     if (ok.isNotEmpty) {
       setState(() {
         _drafts = [..._drafts, ...ok];
@@ -2703,8 +2721,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                           onKeyEvent: _composerKey,
                           onContentInserted: connected ? _pasteContent : null,
                           onDesktopPaste: isDesktop && connected ? _pasteDesktop : null,
-                          hasDesktopClipboardAttachment:
-                              isDesktop && connected ? () => ref.read(desktopClipboardProvider).hasAttachment() : null,
+                          hasDesktopClipboardAttachment: isDesktop && connected
+                              ? () => ref.read(desktopClipboardProvider).hasAttachment()
+                              : null,
                           onStop: _stop,
                           hasAttachments: _drafts.isNotEmpty,
                           leading: TextFieldTapRegion(

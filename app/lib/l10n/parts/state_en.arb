@@ -343,6 +343,7 @@
   "stateAttachmentEmpty": "“{name}” is empty",
   "stateAttachmentImageLimit": "Image “{name}” exceeds 20 MB",
   "stateAttachmentFileLimit": "File “{name}” exceeds 200 MB",
+  "stateDraftAttachmentLimit": "Drafts can hold up to 128 attachments or 400 MB in total. Send or remove some before adding more.",
   "stateAttachmentTotalLimit": "Attachments exceed 400 MB in total",
   "stateBotFinished": "{name} finished working",
   "stateBotQuestion": "{name} asks: {text}",

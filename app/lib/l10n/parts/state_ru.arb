@@ -336,6 +336,7 @@
   "stateAttachmentEmpty": "Файл «{name}» пуст",
   "stateAttachmentImageLimit": "Изображение «{name}» превышает 20 МБ",
   "stateAttachmentFileLimit": "Файл «{name}» превышает 200 МБ",
+  "stateDraftAttachmentLimit": "Во всех черновиках можно хранить до 128 вложений общим объёмом до 400 МБ. Сначала отправьте или удалите часть вложений.",
   "stateAttachmentTotalLimit": "Общий размер вложений превышает 400 МБ",
   "stateBotFinished": "{name} завершил работу",
   "stateBotQuestion": "{name} спрашивает: {text}",

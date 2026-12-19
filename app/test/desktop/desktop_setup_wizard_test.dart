@@ -281,6 +281,8 @@ void main() {
           activeHostProvider.overrideWith(_FixedThisHost.new),
           defaultHostProvider.overrideWithValue(HostRef.thisComputer),
           thisHostAgentsConnectionProvider.overrideWithValue(directHost),
+          // The local DSH link is still loading too; only the agent scan has completed.
+          remoteConnectionProvider(HostRef.thisComputer).overrideWith(_LoadingLink.new),
           thisComputerProvider.overrideWith(
             () => FakeComputer(ThisComputer(phase: ThisComputerPhase.ready, gateway: sampleGateway(devices: const []))),
           ),
@@ -452,4 +454,11 @@ class _FakeWizardScanCarrier extends DshCarrier {
 
   @override
   Future<void> close() async {}
+}
+
+class _LoadingLink extends RemoteConnectionController {
+  _LoadingLink() : super(HostRef.thisComputer);
+
+  @override
+  Future<HostConnection?> build() => Completer<HostConnection?>().future;
 }

@@ -33,9 +33,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../desktop/platform.dart' show isDesktop;
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
+import '../../state/draft_store.dart';
 import '../../state/model_channels_state.dart';
 import '../bots/bot_sheets.dart' show confirmDelete;
 import '../common/expand_reveal.dart';
@@ -375,9 +377,16 @@ class _ProviderLoginPageState extends ConsumerState<_ProviderLoginPage> {
   String get _id => widget.backendId;
   bool get _key => widget.type == 'api_key';
 
+  VoidCallback? _unwatchLogin;
+
   @override
   void initState() {
     super.initState();
+    if (isDesktop) {
+      _unwatchLogin = ref
+          .read(draftStoreProvider.notifier)
+          .watchUiTask(() => _step == _Step.starting || _step == _Step.waiting);
+    }
     final connection = ref.read(agentBackendsConnectionProvider);
     if (connection == null) {
       _step = _Step.failed;
@@ -389,6 +398,7 @@ class _ProviderLoginPageState extends ConsumerState<_ProviderLoginPage> {
 
   @override
   void dispose() {
+    _unwatchLogin?.call();
     _timer?.cancel();
     _copiedTimer?.cancel();
     _answer.dispose();

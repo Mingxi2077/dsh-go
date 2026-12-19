@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../desktop/platform.dart' show isDesktop;
 import '../../l10n/l10n.dart';
+import '../../state/draft_store.dart';
 import '../../state/hosts_state.dart';
 import '../common/app_sheet.dart';
 import '../common/sheet_title_bar.dart';
@@ -34,8 +36,17 @@ class _SelfHostedLoginSheetState extends ConsumerState<SelfHostedLoginSheet> {
   bool _busy = false;
   String? _error;
 
+  VoidCallback? _unwatchLogin;
+
+  @override
+  void initState() {
+    super.initState();
+    if (isDesktop) _unwatchLogin = ref.read(draftStoreProvider.notifier).watchUiTask(() => mounted);
+  }
+
   @override
   void dispose() {
+    _unwatchLogin?.call();
     _server.dispose();
     _email.dispose();
     _password.dispose();

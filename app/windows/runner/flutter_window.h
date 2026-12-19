@@ -13,7 +13,7 @@
 #include "render_config.h"
 #include "win32_window.h"
 #include "windows_drop.h"
-#include "windows_tray.h"
+#include "tray_ipc.h"
 
 // A window that hosts a Flutter view plus Windows-native desktop channels
 // (firewall elevation, system tray, and ANGLE render-mode controls).
@@ -86,6 +86,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       windows_channel_;
   WindowsTray tray_;
+  tray_ipc::Registration registration_;
+  bool standalone_tray_ = false;
+  bool quitting_ = false;
   WindowsDropTarget* drop_target_ = nullptr;
   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
       pending_firewall_result_;

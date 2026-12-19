@@ -336,6 +336,7 @@
   "stateAttachmentEmpty": "「{name}」は空のファイルです",
   "stateAttachmentImageLimit": "画像「{name}」が20 MBを超えています",
   "stateAttachmentFileLimit": "ファイル「{name}」が200 MBを超えています",
+  "stateDraftAttachmentLimit": "下書き全体で添付ファイルは128個、合計400 MBまでです。追加する前に一部を送信または削除してください。",
   "stateAttachmentTotalLimit": "添付ファイルの合計サイズが400 MBを超えています",
   "stateBotFinished": "{name} の作業が完了しました",
   "stateBotQuestion": "{name} からの質問：{text}",

@@ -28,6 +28,7 @@ import '../state/connection_state.dart'
 import '../state/hosts_state.dart' show HostKind, HostRef, defaultHostProvider;
 import 'dsh_presence.dart';
 import 'this_computer.dart';
+import 'windows_channel.dart';
 import 'windows_firewall.dart';
 
 enum LocalHostFailure { noNode, oldNode, failed }
@@ -95,7 +96,14 @@ class LocalHostPlace {
 
 /// The agent host of this computer.
 class LocalHost {
-  LocalHost({required this.place, required this.loadPackage, this.packageId, this.probeAttempts = 3});
+  LocalHost({
+    required this.place,
+    required this.loadPackage,
+    this.packageId,
+    this.probeAttempts = 3,
+    this.startTimeout = const Duration(seconds: 75),
+    this.verifyStopped,
+  });
 
   final LocalHostPlace place;
   final Future<AgentHostPackage> Function() loadPackage;
@@ -103,8 +111,35 @@ class LocalHost {
   /// When set, lets [ensure] skip loading the bundled asset package once an equal or newer version is already installed.
   final String? packageId;
   final int probeAttempts;
+  final Duration startTimeout;
+  final Future<bool> Function()? verifyStopped;
+  final _children = <Future<Process>>{};
+  bool get hasStartupChild => _children.isNotEmpty;
   ({AgentHostPlace host, String program})? _started;
   String? _discoveredProgram;
+  bool _quitting = false;
+  Future<String>? _starting;
+
+  Future<bool> stopForQuit() async {
+    _quitting = true;
+    var stopped = false;
+    try {
+      for (final pending in _children.toList()) {
+        final child = await pending;
+        child.kill();
+        await child.exitCode;
+      }
+      if (!await stop(timeout: const Duration(seconds: 30))) return false;
+      stopped = await verifyStopped?.call() ?? true;
+      return stopped;
+    } finally {
+      if (!stopped) _quitting = false;
+    }
+  }
+
+  void resumeAfterCancelledQuit() {
+    _quitting = false;
+  }
 
   /// The Node executable running this computer's host, if known.
   String? get program => _started?.program ?? _discoveredProgram ?? place.bundledNode;
@@ -142,12 +177,14 @@ class LocalHost {
     }
     if (running != null) return running.host;
     node ??= await _findNode();
-    final printed = await _node(node, [
-      _entry(installed),
-      'start',
-      '--json',
-      ..._data,
-    ], const Duration(seconds: 75));
+    if (_quitting) throw const LocalHostException(LocalHostFailure.failed, 'quitting');
+    final start = _starting ??= _node(node, [_entry(installed), 'start', '--json', ..._data], startTimeout);
+    final String printed;
+    try {
+      printed = await start;
+    } finally {
+      if (identical(_starting, start)) _starting = null;
+    }
     final lines = const LineSplitter().convert(printed.trim());
     final started = AgentHostPlace.parse(lines.isEmpty ? null : lines.last);
     if (started == null || await _answers(started) == null) {
@@ -158,21 +195,26 @@ class LocalHost {
   }
 
   /// Tells this computer's host to stop (and stops `run.mjs` retries), waiting briefly for it to exit.
-  Future<void> stop({Duration timeout = const Duration(milliseconds: 1500)}) async {
-    final deadline = DateTime.now().add(timeout);
-    if (await _installed() != null) {
-      try {
-        await File('${place.root.path}/host/stop').writeAsString('');
-      } on FileSystemException {
-        // Best-effort marker: quitting must never fail if the host directory is unavailable.
-      }
-    }
+  Future<bool> stop({Duration timeout = const Duration(milliseconds: 1500)}) async {
+    final elapsed = Stopwatch()..start();
     final hostFile = File('${place.data.path}/host.json');
-    final found = AgentHostPlace.parse(await _read(hostFile));
-    if (found == null) return;
+    final raw = await _read(hostFile);
+    final program = _parseProgram(raw);
+    final bundled = place.bundledNode;
+    String normalized(String path) {
+      final absolute = File(path).absolute.path;
+      return Platform.isWindows ? absolute.replaceAll('/', r'\').toLowerCase() : absolute;
+    }
+
+    if (bundled != null && program != null && normalized(program) != normalized(bundled)) return true;
+    if (await _installed() != null) {
+      await File('${place.root.path}/host/stop').writeAsString('');
+    }
+    final found = AgentHostPlace.parse(raw);
+    if (found == null) return true;
     final uri = Uri(scheme: 'http', host: '127.0.0.1', port: found.port);
     Duration left() {
-      final remaining = deadline.difference(DateTime.now());
+      final remaining = timeout - elapsed.elapsed;
       return remaining <= Duration.zero ? Duration.zero : remaining;
     }
 
@@ -182,22 +224,28 @@ class LocalHost {
       final minRequest = timeout < const Duration(milliseconds: 300) ? timeout : const Duration(milliseconds: 300);
       final budget = left();
       final requestTimeout = budget < minRequest ? minRequest : budget;
-      if (requestTimeout <= Duration.zero) return;
-      final response = await connection.postJson('/dsh-go/v1/agent-host', const {'action': 'stop'}, timeout: requestTimeout);
+      if (requestTimeout <= Duration.zero) return false;
+      final response = await connection.postJson('/dsh-go/v1/agent-host', const {
+        'action': 'stop',
+      }, timeout: requestTimeout);
       wait = response.statusCode == 200 || response.statusCode == 503;
+    } on DshTransportException {
+      // A stale host.json and a hung Host can both fail the request. Only
+      // the bundled process check below can confirm exit in that case.
+      return _quitting && verifyStopped != null;
     } on DshException {
-      return;
+      return false;
     } finally {
       // Close the stop request socket immediately so keep-alive never delays server.close().
       connection.close();
     }
-    if (!wait) return;
+    if (!wait) return false;
     while (left() > Duration.zero) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       final current = AgentHostPlace.parse(await _read(hostFile));
-      if (current == null || current.port != found.port || current.token != found.token) return;
+      if (current == null || current.port != found.port || current.token != found.token) return true;
       final remaining = left();
-      if (remaining == Duration.zero) return;
+      if (remaining == Duration.zero) return false;
       final probe = found.connection(uri);
       try {
         final pingBudget = remaining < const Duration(milliseconds: 500)
@@ -205,15 +253,16 @@ class LocalHost {
             : const Duration(milliseconds: 500);
         await probe.agentHostPing(timeout: pingBudget);
       } on DshTransportException {
-        return;
+        return true;
       } on DshHttpException catch (error) {
-        if (error.statusCode != 503) return;
+        if (error.statusCode != 503) return false;
       } on DshException {
-        return;
+        return false;
       } finally {
         probe.close();
       }
     }
+    return false;
   }
 
   List<String> get _data => place.dataRoot == null ? const [] : ['--data', place.dataRoot!.path];
@@ -289,18 +338,37 @@ class LocalHost {
   }
 
   Future<String> _node(String node, List<String> args, Duration timeout) async {
-    final result = await Process.run(
+    if (_quitting) throw const LocalHostException(LocalHostFailure.failed, 'quitting');
+    final pending = Process.start(
       node,
       args,
       workingDirectory: place.root.path,
       environment: {...place.environment, 'HOME': place.home.path, 'USERPROFILE': place.home.path},
-      stdoutEncoding: utf8,
-      stderrEncoding: utf8,
-    ).timeout(timeout);
-    if (result.exitCode != 0) {
-      throw LocalHostException(LocalHostFailure.failed, '${result.stdout}${result.stderr}'.trim());
+    );
+    _children.add(pending);
+    try {
+      final process = await pending;
+      await process.stdin.close();
+      final output = (
+        process.stdout.transform(utf8.decoder).join(),
+        process.stderr.transform(utf8.decoder).join(),
+      ).wait;
+      final code = await process.exitCode.timeout(
+        timeout,
+        onTimeout: () async {
+          process.kill();
+          await process.exitCode;
+          await output;
+          throw TimeoutException('Node ${args.first == '-p' ? 'probe' : args[1]} timed out', timeout);
+        },
+      );
+      final (stdout, stderr) = await output;
+      if (_quitting) throw const LocalHostException(LocalHostFailure.failed, 'quitting');
+      if (code != 0) throw LocalHostException(LocalHostFailure.failed, '$stdout$stderr'.trim());
+      return stdout;
+    } finally {
+      _children.remove(pending);
     }
-    return result.stdout as String;
   }
 
   /// The Node that comes with the app, else `node` 22 or newer on PATH.
@@ -310,12 +378,11 @@ class LocalHost {
     String? old;
     for (final candidate in candidates) {
       try {
-        final result = await Process.run(candidate, [
+        final result = await _node(candidate, [
           '-p',
           'JSON.stringify([process.versions.node, process.execPath])',
-        ], stdoutEncoding: utf8);
-        if (result.exitCode != 0) continue;
-        final [String version, String program] = jsonDecode(result.stdout as String) as List;
+        ], const Duration(seconds: 10));
+        final [String version, String program] = jsonDecode(result) as List;
         if ((int.tryParse(version.split('.').first) ?? 0) >= 22) return program;
         old = version;
       } on ProcessException {
@@ -366,6 +433,16 @@ final localHostProvider = Provider<LocalHost>(
     place: ref.watch(localHostPlaceProvider),
     loadPackage: () => ref.read(agentHostPackageProvider.future),
     packageId: AppInfo.version,
+    verifyStopped: Platform.isWindows && ref.watch(localHostPlaceProvider).bundledNode != null
+        ? () async {
+            final deadline = Stopwatch()..start();
+            while (await windowsChannel.invokeMethod<bool>('hostStopped') != true) {
+              if (deadline.elapsed >= const Duration(seconds: 5)) return false;
+              await Future<void>.delayed(const Duration(milliseconds: 100));
+            }
+            return true;
+          }
+        : null,
   ),
 );
 
@@ -375,7 +452,7 @@ final localComputerRetryProvider = Provider<Duration>((ref) => const Duration(se
 class LocalComputerController extends ThisComputerController {
   int _round = 0;
   int _ups = 0;
-  Future<void>? _stopping;
+  Future<bool>? _stopping;
   DshConnection? _connection;
   void Function()? _cancelWatch;
   StreamSubscription<RemoteAccountState>? _remoteSub;
@@ -417,9 +494,9 @@ class LocalComputerController extends ThisComputerController {
   }
 
   /// Stops watching and shuts down this computer's host so quitting leaves no orphan process behind.
-  Future<void> stopForQuit() => _stopping ??= _stopForQuit();
+  Future<bool> stopForQuit() => _stopping ??= _stopForQuit();
 
-  Future<void> _stopForQuit() async {
+  Future<bool> _stopForQuit() async {
     _round++;
     _cancelWatch?.call();
     _cancelWatch = null;
@@ -427,9 +504,34 @@ class LocalComputerController extends ThisComputerController {
     _place = null;
     _connection?.close();
     _connection = null;
-    if (ref.mounted) {
-      await ref.read(localHostProvider).stop();
+    var stopped = false;
+    try {
+      stopped = await ref.read(localHostProvider).stopForQuit();
+      return stopped;
+    } finally {
+      if (!stopped) {
+        _stopping = null;
+        if (ref.mounted) {
+          _failPlacement(const LocalHostException(LocalHostFailure.failed, 'Host shutdown was not confirmed'));
+        }
+      }
     }
+  }
+
+  void resumeAfterCancelledQuit() {
+    ref.read(localHostProvider).resumeAfterCancelledQuit();
+    if (_stopping == null) return;
+    _stopping = null;
+    _failPlacement(const LocalHostException(LocalHostFailure.failed, 'Host stopped before Quit was cancelled'));
+  }
+
+  void _failPlacement(Object error, [StackTrace? stack]) {
+    _place = null;
+    if (_placed.isCompleted) _placed = Completer<AgentHostPlace>();
+    // The host can fail before the first link asks for its address.
+    _placed.future.ignore();
+    _placed.completeError(error, stack);
+    state = ThisComputer(phase: ThisComputerPhase.failed, error: error);
   }
 
   @override
@@ -553,12 +655,7 @@ class LocalComputerController extends ThisComputerController {
         if (!_current(round)) return;
         // Before the first answer the person is told; after it the host may only be restarting.
         if (!announced) {
-          _place = null;
-          if (_placed.isCompleted) _placed = Completer<AgentHostPlace>();
-          // The host can fail before the first link asks for its address.
-          _placed.future.ignore();
-          _placed.completeError(error, stack);
-          state = ThisComputer(phase: ThisComputerPhase.failed, error: error);
+          _failPlacement(error, stack);
           return;
         }
       }

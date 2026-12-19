@@ -340,7 +340,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
   /// [backend]'s conversation [session] on the active Host (null: its new chat).
   String _keyOf(String backend, String? session) {
     final host = ref.read(activeHostProvider);
-    return 'agent:${host.kind.name}.${host.id}:$backend:${session ?? 'new'}';
+    return '${DraftStore.agentPrefix(host.kind.name, host.id)}$backend:${session ?? 'new'}';
   }
 
   void _saveDraft() => _draftStore.save(_draftKey, _input.text, _drafts);
@@ -414,7 +414,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     _ => null,
   };
 
-  Future<void> _send([SendMode mode = SendMode.now]) async {
+  Future<void> _send([SendMode mode = SendMode.now]) => _draftStore.editing(() => _sendDraft(mode), sending: _drafts);
+
+  Future<void> _sendDraft(SendMode mode) async {
     _dismissSendToolbar();
     final view = ref.read(agentChatProvider);
     if (_hasPluginMentions(view.backendId) && _mentions.pickHighlighted()) return;
@@ -630,7 +632,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
   int _maxPictures(AgentChatView view) =>
       min(maxAttachments, view.capabilities.imageLimits?.maxImagesPerMessage ?? maxAttachments);
 
-  Future<void> _attach() async {
+  Future<void> _attach() => _draftStore.editing(_attachDraft);
+
+  Future<void> _attachDraft() async {
     final key = _draftKey;
     final view = ref.read(agentChatProvider);
     final choice = await showPlusPanel(
@@ -689,7 +693,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     _addDrafts([picture]);
   }
 
-  Future<bool> _pasteDesktop() async {
+  Future<bool> _pasteDesktop() => _draftStore.editing(_pasteDesktopDraft);
+
+  Future<bool> _pasteDesktopDraft() async {
     final key = _draftKey;
     final picked = await readDesktopClipboardAttachments(
       ref.read(desktopClipboardProvider),
@@ -703,7 +709,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     return true;
   }
 
-  Future<void> _dropFiles(List<String> paths) async {
+  Future<void> _dropFiles(List<String> paths) => _draftStore.editing(() => _dropFilesDraft(paths));
+
+  Future<void> _dropFilesDraft(List<String> paths) async {
     if (paths.isEmpty) return;
     final key = _draftKey;
     final picked = await readAttachmentFilePaths(
@@ -735,6 +743,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
       }
     }
     final (:ok, problem: said) = admitDrafts(_drafts, wanted, problem: problem);
+    if (ok.isNotEmpty && !_draftStore.admits(_draftKey, [..._drafts, ...ok])) {
+      _toast(appL10n.stateDraftAttachmentLimit);
+      return;
+    }
     if (ok.isNotEmpty) {
       setState(() {
         _drafts = [..._drafts, ...ok];

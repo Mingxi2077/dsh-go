@@ -5,6 +5,7 @@
 //
 // Never invokes real UAC, never mutates host firewall rules, and never emits speaker audio.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -461,8 +462,9 @@ void main() {
         calls++;
         events.add('beforeQuit');
         expect(wmCalls.map((c) => c.method), contains('hide'));
-        expect(winCalls.where((c) => c.method == 'trayDestroy'), hasLength(1));
+        expect(winCalls.where((c) => c.method == 'trayDestroy'), isEmpty);
         expect(wmCalls.where((c) => c.method == 'destroy'), isEmpty);
+        return true;
       };
 
       DesktopWindow.instance.close();
@@ -480,12 +482,12 @@ void main() {
       expect(exitCodes, [0]);
     });
 
-    test('failing or hanging onBeforeQuit still destroys the window and exits', () async {
+    test('failing or hanging onBeforeQuit retains the window', () async {
       await DesktopWindow.instance.debugInitTray();
       DesktopWindow.instance.onBeforeQuit = () async => throw StateError('boom');
       await DesktopWindow.instance.quit();
-      expect(wmCalls.map((c) => c.method), contains('destroy'));
-      expect(exitCodes, [0]);
+      expect(wmCalls.map((c) => c.method), isNot(contains('destroy')));
+      expect(exitCodes, isEmpty);
 
       DesktopWindow.instance.debugReset();
       DesktopWindow.instance.debugUseNativeWindowsTray = true;
@@ -495,11 +497,87 @@ void main() {
       exitCodes.clear();
       DesktopWindow.instance.debugExit = exitCodes.add;
       await DesktopWindow.instance.debugInitTray();
-      DesktopWindow.instance.onBeforeQuit = () => Future<void>.delayed(const Duration(seconds: 5));
+      final stop = Completer<bool>();
+      DesktopWindow.instance.onBeforeQuit = () => stop.future;
+      DesktopWindow.instance.onQuitCancelled = () => fail('A failed stop must not resume the Host');
 
       await DesktopWindow.instance.quit();
-      expect(wmCalls.map((c) => c.method), contains('destroy'));
+      expect(wmCalls.map((c) => c.method), isNot(contains('destroy')));
+      expect(exitCodes, isEmpty);
+      stop.completeError(StateError('late stop failure'));
+      await pumpEventQueue();
+    });
+
+    for (final held in ['focus', 'trayQuitCancel']) {
+      test('a newer Quit supersedes cancellation waiting on $held', () async {
+        final window = DesktopWindow.instance;
+        final reached = Completer<void>();
+        final release = Completer<void>();
+        final stopping = Completer<void>();
+        final stop = Completer<bool>();
+        messenger.setMockMethodCallHandler(windowManagerChannel, (call) async {
+          if (call.method == 'isMinimized') return false;
+          if (call.method == held) {
+            reached.complete();
+            await release.future;
+          }
+          return null;
+        });
+        messenger.setMockMethodCallHandler(windowsChannel, (call) async {
+          winCalls.add(call);
+          if (call.method == 'trayInit') return 'standalone';
+          if (call.method == held) {
+            reached.complete();
+            await release.future;
+          }
+          return call.method == 'trayDestroy';
+        });
+        await window.debugInitTray();
+        window.onBeforeQuit = () async => false;
+        final first = window.quit();
+        await reached.future;
+        window.onBeforeQuit = () {
+          stopping.complete();
+          return stop.future;
+        };
+        final second = window.quit();
+        await stopping.future;
+        expect(winCalls.where((c) => c.method == 'trayQuitBegin'), hasLength(2));
+        release.complete();
+        await first;
+        final ready = window.standaloneTray.value;
+        stop.complete(true);
+        await second;
+        expect(winCalls.lastWhere((c) => c.method.startsWith('trayQuit')).method, 'trayQuitBegin');
+        expect(ready, isTrue);
+        expect(exitCodes, [0]);
+      });
+    }
+
+    test('only the latest timed-out Quit can resume the Host; a final Quit supersedes both', () async {
+      final window = DesktopWindow.instance;
+      await window.debugInitTray();
+      final first = Completer<bool>();
+      final second = Completer<bool>();
+      var resumes = 0;
+      window.onQuitCancelled = () => resumes++;
+      window.debugBeforeQuitTimeout = Duration.zero;
+      window.onBeforeQuit = () => first.future;
+      await window.quit();
+      window.onBeforeQuit = () => second.future;
+      await window.quit();
+      first.complete(true);
+      await pumpEventQueue();
+      expect(resumes, 0);
+      expect(exitCodes, isEmpty);
+
+      // LocalComputerController shares its pending stop with the next Quit.
+      window.debugBeforeQuitTimeout = const Duration(seconds: 5);
+      final finalQuit = window.quit();
+      second.complete(true);
+      await finalQuit;
       expect(exitCodes, [0]);
+      expect(resumes, 0);
     });
   });
 

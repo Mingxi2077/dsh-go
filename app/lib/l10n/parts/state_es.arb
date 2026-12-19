@@ -336,6 +336,7 @@
   "stateAttachmentEmpty": "\"{name}\" está vacío",
   "stateAttachmentImageLimit": "La imagen \"{name}\" supera los 20 MB",
   "stateAttachmentFileLimit": "El archivo \"{name}\" supera los 200 MB",
+  "stateDraftAttachmentLimit": "Los borradores admiten hasta 128 adjuntos y 400 MB en total. Envía o elimina algunos antes de añadir más.",
   "stateAttachmentTotalLimit": "El tamaño total de los adjuntos supera los 400 MB",
   "stateBotFinished": "{name} terminó su tarea",
   "stateBotQuestion": "{name} te pregunta: {text}",

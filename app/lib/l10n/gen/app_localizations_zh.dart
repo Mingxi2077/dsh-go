@@ -11206,6 +11206,27 @@ class L10nZh extends L10n {
   String get desktopClose => '关闭';
 
   @override
+  String get desktopTrayMemory => '窗口内存';
+
+  @override
+  String get desktopTrayInstant => '极速恢复';
+
+  @override
+  String get desktopTraySmart => '智能释放 · 10 分钟';
+
+  @override
+  String get desktopTrayEco => '极致省内存';
+
+  @override
+  String get desktopTrayInstantDescription => '窗口常驻内存，随时快速恢复。';
+
+  @override
+  String get desktopTraySmartDescription => '收进托盘 10 分钟后释放窗口内存。';
+
+  @override
+  String get desktopTrayEcoDescription => '立即释放窗口内存，再次打开需要稍等。';
+
+  @override
   String get desktopRecent => '最近';
 
   @override
@@ -30482,6 +30503,9 @@ class L10nZh extends L10n {
   String stateAttachmentFileLimit(String name) {
     return '文件「$name」超过 200 MB';
   }
+
+  @override
+  String get stateDraftAttachmentLimit => '所有草稿合计最多保留 128 个附件、400 MB。请先发送或移除部分附件。';
 
   @override
   String get stateAttachmentTotalLimit => '附件总大小超过 400 MB';

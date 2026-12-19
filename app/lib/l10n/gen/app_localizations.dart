@@ -20627,6 +20627,48 @@ abstract class L10n {
   /// **'关闭'**
   String get desktopClose;
 
+  /// No description provided for @desktopTrayMemory.
+  ///
+  /// In zh, this message translates to:
+  /// **'窗口内存'**
+  String get desktopTrayMemory;
+
+  /// No description provided for @desktopTrayInstant.
+  ///
+  /// In zh, this message translates to:
+  /// **'极速恢复'**
+  String get desktopTrayInstant;
+
+  /// No description provided for @desktopTraySmart.
+  ///
+  /// In zh, this message translates to:
+  /// **'智能释放 · 10 分钟'**
+  String get desktopTraySmart;
+
+  /// No description provided for @desktopTrayEco.
+  ///
+  /// In zh, this message translates to:
+  /// **'极致省内存'**
+  String get desktopTrayEco;
+
+  /// No description provided for @desktopTrayInstantDescription.
+  ///
+  /// In zh, this message translates to:
+  /// **'窗口常驻内存，随时快速恢复。'**
+  String get desktopTrayInstantDescription;
+
+  /// No description provided for @desktopTraySmartDescription.
+  ///
+  /// In zh, this message translates to:
+  /// **'收进托盘 10 分钟后释放窗口内存。'**
+  String get desktopTraySmartDescription;
+
+  /// No description provided for @desktopTrayEcoDescription.
+  ///
+  /// In zh, this message translates to:
+  /// **'立即释放窗口内存，再次打开需要稍等。'**
+  String get desktopTrayEcoDescription;
+
   /// No description provided for @desktopRecent.
   ///
   /// In zh, this message translates to:
@@ -55864,6 +55906,12 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'文件「{name}」超过 200 MB'**
   String stateAttachmentFileLimit(String name);
+
+  /// No description provided for @stateDraftAttachmentLimit.
+  ///
+  /// In zh, this message translates to:
+  /// **'所有草稿合计最多保留 128 个附件、400 MB。请先发送或移除部分附件。'**
+  String get stateDraftAttachmentLimit;
 
   /// No description provided for @stateAttachmentTotalLimit.
   ///

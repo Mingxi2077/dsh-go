@@ -142,6 +142,7 @@ class SessionDeletionController extends Notifier<bool> {
     final identity = ref.read(readListIdentityProvider);
     final snapshots = ref.read(imageSnapshotsProvider);
     final snapshotHost = imageSnapshotHost(owner.connection);
+    final agentHostPrefix = DraftStore.agentPrefix(owner.host.kind.name, owner.host.id);
     state = true;
     try {
       if (!owned()) return const SessionDeletionResult(retired: true);
@@ -166,6 +167,7 @@ class SessionDeletionController extends Notifier<bool> {
               debugPrint('Image snapshot cleanup failed: ${error.runtimeType}');
             }),
           );
+          if (ref.mounted) ref.read(draftStoreProvider.notifier).forget(id, agentHost: agentHostPrefix);
           // A late response belongs to its old Host, never to a new screen.
           if (!owned()) break;
           deleted.add(id);

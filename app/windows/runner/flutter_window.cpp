@@ -10,6 +10,7 @@
 
 #include "firewall_elevation.h"
 #include "flutter/generated_plugin_registrant.h"
+#include "tray_ipc.h"
 #include "utils.h"
 #include "windows_clipboard.h"
 #include "windows_installer.h"
@@ -17,6 +18,7 @@
 namespace {
 
 constexpr UINT_PTR kShowFallbackTimer = 1;
+constexpr UINT_PTR kTrayWatchTimer = 3;
 constexpr UINT kFirewallDoneMessage = WM_APP + 102;
 constexpr char kWindowsChannelName[] = "dsh/windows";
 
@@ -241,7 +243,50 @@ void FlutterWindow::HandleWindowsCall(
     HandleTrayInit(args, std::move(result));
   } else if (method == "trayUpdate") {
     HandleTrayUpdate(args, std::move(result));
+  } else if (method == "trayQuitBegin") {
+    quitting_ = true;
+    tray_ipc::SetDiscoverable(GetHandle(), false);
+    if (standalone_tray_) tray_ipc::Send(GetHandle(), tray_ipc::Request::kQuitBegin);
+    result->Success();
+  } else if (method == "hostStopped") {
+    result->Success(flutter::EncodableValue(tray_ipc::HostStopped()));
+  } else if (method == "trayUiReleasing") {
+    std::string outcome = "lost";
+    if (standalone_tray_) {
+      outcome = pending_firewall_result_ || quitting_ || IsWindowVisible(GetHandle())
+                    ? "refused" : registration_.Release(GetHandle());
+    }
+    if (outcome == "accepted") tray_ipc::SetDiscoverable(GetHandle(), false);
+    result->Success(flutter::EncodableValue(outcome));
+  } else if (method == "trayUiReleaseConfirm") {
+    const bool confirmed = standalone_tray_ && !pending_firewall_result_ && !quitting_ &&
+        !IsWindowVisible(GetHandle()) && tray_ipc::Send(GetHandle(), tray_ipc::Request::kUiReleaseConfirm) == 1;
+    result->Success(flutter::EncodableValue(confirmed));
+  } else if (method == "trayUiReleaseCancel" || method == "trayQuitCancel") {
+    const bool quit = method == "trayQuitCancel";
+    if (quit) quitting_ = false;
+    if (!quitting_) tray_ipc::SetDiscoverable(GetHandle(), true);
+    const bool restored = standalone_tray_ && (quit
+        ? registration_.CancelQuit(GetHandle())
+        : registration_.CancelRelease(GetHandle()));
+    result->Success(flutter::EncodableValue(restored));
+  } else if (method == "trayRecover") {
+    if (standalone_tray_ && !quitting_) {
+      tray_ipc::SetDiscoverable(GetHandle(), true);
+      registration_.pending_register_ = true;
+    }
+    result->Success();
   } else if (method == "trayDestroy") {
+    quitting_ = true;
+    tray_ipc::SetDiscoverable(GetHandle(), false);
+    if (standalone_tray_) {
+      if (!tray_ipc::QuitTray(GetHandle())) {
+        result->Success(flutter::EncodableValue(false));
+        return;
+      }
+      standalone_tray_ = false;
+    }
+    KillTimer(GetHandle(), kTrayWatchTimer);
     tray_.Destroy();
     result->Success(flutter::EncodableValue(true));
   } else if (method == "getRenderMode") {
@@ -256,7 +301,7 @@ void FlutterWindow::HandleWindowsCall(
   } else if (method == "setDropEnabled") {
     HandleSetDropEnabled(call.arguments(), std::move(result));
   } else if (method == "getAutoStart") {
-    result->Success(flutter::EncodableValue(windows_installer::GetAutoStart()));
+    result->Success(flutter::EncodableValue(windows_installer::GetAutoStart(GetExecutablePath())));
   } else if (method == "setAutoStart") {
     HandleSetAutoStart(args, std::move(result));
   } else if (method == "getDesktopInstallInfo") {
@@ -298,7 +343,7 @@ void FlutterWindow::HandleAllowFirewall(
   }
 
   firewall::PathValidation checked =
-      firewall::ValidateNodeProgramPath(raw_program);
+      firewall::ValidateNodeProgramPath(raw_program, exe_path);
   if (!checked.ok) {
     result->Error(checked.error_code, checked.error_message);
     return;
@@ -349,6 +394,20 @@ void FlutterWindow::HandleTrayInit(
     return;
   }
 
+  const auto* value = FindValue(args, "autoStart");
+  const auto* start = value ? std::get_if<bool>(value) : nullptr;
+  tray_ipc::Menu menu{tooltip, start && *start, items, {}};
+  if (const auto* locale = FindString(args, "locale")) Utf16FromUtf8(*locale, &menu.locale);
+  standalone_tray_ = tray_ipc::StartTray(GetHandle(), menu);
+  if (standalone_tray_) {
+    registration_ = {std::move(menu)};
+    SetTimer(GetHandle(), kTrayWatchTimer, 2000, nullptr);
+    result->Success(flutter::EncodableValue("standalone"));
+    // Deliver cold-start actions only after Dart has installed the tray handler.
+    PostMessageW(GetHandle(), tray_ipc::kActionReady, 0, 0);
+    return;
+  }
+
   auto alive = alive_;
   bool ok = tray_.Init(
       GetHandle(), icon_path, tooltip, items,
@@ -358,7 +417,7 @@ void FlutterWindow::HandleTrayInit(
         }
         windows_channel_->InvokeMethod(
             "onTrayAction",
-            std::make_unique<flutter::EncodableValue>(key));
+            std::make_unique<flutter::EncodableValue>(key == "restored" ? "restored_builtin" : key));
       });
   if (!ok) {
     result->Error("tray_unavailable", "could not initialize Windows tray icon");
@@ -370,27 +429,31 @@ void FlutterWindow::HandleTrayInit(
 void FlutterWindow::HandleTrayUpdate(
     const flutter::EncodableMap* args,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-  if (!tray_.IsActive()) {
-    result->Success(flutter::EncodableValue(false));
+  tray_ipc::Menu menu;
+  const auto* tip = FindString(args, "toolTip");
+  const auto* value = FindValue(args, "autoStart");
+  const auto* start = value ? std::get_if<bool>(value) : nullptr;
+  if (!tip || !Utf16FromUtf8(*tip, &menu.tooltip) ||
+      !ParseTrayItems(FindValue(args, "items"), &menu.items)) {
+    result->Error("invalid_args", "invalid tray menu");
     return;
   }
-  if (const auto* tip_utf8 = FindString(args, "toolTip")) {
-    std::wstring tooltip;
-    if (!Utf16FromUtf8(*tip_utf8, &tooltip)) {
-      result->Error("invalid_args", "toolTip is not valid UTF-8");
-      return;
+  menu.auto_start = start && *start;
+  if (const auto* locale = FindString(args, "locale")) Utf16FromUtf8(*locale, &menu.locale);
+  bool ok;
+  if (standalone_tray_) {
+    registration_.menu = std::move(menu);
+    const bool recovering = registration_.Pending();
+    ok = recovering ? registration_.Recover(GetHandle())
+                    : tray_ipc::Send(GetHandle(), tray_ipc::Request::kUpdate, &registration_.menu) == 1;
+    if (!ok) registration_.pending_register_ = true;
+    if (ok && recovering) {
+      windows_channel_->InvokeMethod("onTrayAction", std::make_unique<flutter::EncodableValue>("restored_standalone"));
     }
-    tray_.SetToolTip(tooltip);
+  } else {
+    ok = tray_.IsActive() && tray_.SetToolTip(menu.tooltip) && tray_.SetMenu(menu.items);
   }
-  if (const auto* raw_items = FindValue(args, "items")) {
-    std::vector<WindowsTrayMenuItem> items;
-    if (!ParseTrayItems(raw_items, &items)) {
-      result->Error("invalid_args", "invalid tray menu items");
-      return;
-    }
-    tray_.SetMenu(items);
-  }
-  result->Success(flutter::EncodableValue(true));
+  result->Success(flutter::EncodableValue(ok));
 }
 
 void FlutterWindow::HandleGetRenderMode(
@@ -443,6 +506,7 @@ void FlutterWindow::HandleSetRenderMode(
       result->Error("restart_failed", "could not launch restarted process");
       return;
     }
+    tray_ipc::SetDiscoverable(GetHandle(), false);
     render_config::AppendDiagEvent(render_diag_path_, "relaunch=started");
   }
   result->Success(flutter::EncodableValue(true));
@@ -606,6 +670,36 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == tray_ipc::kBringForward) {
+    if (!tray_ipc::IsDiscoverable(hwnd)) return 0;
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
+    return IsWindowVisible(hwnd);
+  }
+  if (message == WM_TIMER && wparam == kTrayWatchTimer && standalone_tray_) {
+    if (quitting_) return 0;
+    if (!tray_ipc::FindTray()) {
+      if (!registration_.Pending()) {
+        registration_.pending_register_ = true;
+        windows_channel_->InvokeMethod("onTrayAction", std::make_unique<flutter::EncodableValue>("unavailable"));
+      }
+    } else if (registration_.Recover(hwnd)) {
+      windows_channel_->InvokeMethod("onTrayAction", std::make_unique<flutter::EncodableValue>("restored_standalone"));
+    }
+    return 0;
+  }
+  if (message == tray_ipc::kActionReady && standalone_tray_ && windows_channel_) {
+    auto key = tray_ipc::TakeAction(hwnd);
+    if (!key.empty()) {
+      // Explorer can restore the icon independently of the IPC handshake.
+      if (key != "restored" || (!quitting_ && !registration_.Pending())) {
+        if (key == "restored") key = "restored_standalone";
+        windows_channel_->InvokeMethod("onTrayAction", std::make_unique<flutter::EncodableValue>(key));
+      }
+      PostMessageW(hwnd, tray_ipc::kActionReady, 0, 0);
+    }
+    return 0;
+  }
   if (message == kFirewallDoneMessage) {
     std::unique_ptr<firewall::ElevationResult> payload(
         reinterpret_cast<firewall::ElevationResult*>(lparam));
@@ -640,6 +734,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_DESTROY:
+      tray_ipc::SetDiscoverable(hwnd, false);
+      KillTimer(hwnd, kTrayWatchTimer);
       alive_->store(false, std::memory_order_release);
       ::KillTimer(hwnd, kShowFallbackTimer);
       {

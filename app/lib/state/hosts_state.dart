@@ -17,6 +17,7 @@ import '../remote/relay/webrtc_peer.dart';
 import '../remote/secret_store.dart';
 import '../remote/ssh/ssh_host_config.dart';
 import '../remote/ssh/ssh_transport.dart';
+import 'draft_store.dart';
 import 'sessions_state.dart';
 import 'read_list_epoch.dart';
 
@@ -198,6 +199,7 @@ class HostsController extends Notifier<HostsState> {
       hosts[index] = config;
     } else {
       hosts.add(config);
+      ref.read(draftStoreProvider.notifier).allowHost(DraftStore.agentPrefix(HostKind.ssh.name, config.id));
     }
     return _persist(hosts);
   }
@@ -263,6 +265,7 @@ class HostsController extends Notifier<HostsState> {
         await _secrets.delete(key);
       } catch (_) {}
     }
+    if (saved) ref.read(draftStoreProvider.notifier).removeByPrefix(DraftStore.agentPrefix(HostKind.ssh.name, id));
     unawaited(ref.read(activeHostProvider.notifier).forget((h) => h == HostRef.ssh(id)));
     return saved;
   }

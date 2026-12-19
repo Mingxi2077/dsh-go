@@ -29,6 +29,7 @@ import '../../desktop/platform.dart';
 import '../../desktop/ui/file_drop_overlay.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../state/draft_store.dart';
 import '../../state/hive_state.dart';
 import '../chat/empty_actions.dart' show quietCardRim;
 import '../chat/render/markdown_body.dart';
@@ -77,6 +78,7 @@ class _RoomPageState extends ConsumerState<RoomPage> {
   late final Timer _clock;
   final _line = FocusNode();
   final _draft = TextEditingController();
+  VoidCallback? _unwatchDraft;
   final _composer = GlobalKey();
   final _side = GlobalKey<RoomSideSheetState>();
   final _dial = GlobalKey();
@@ -94,11 +96,15 @@ class _RoomPageState extends ConsumerState<RoomPage> {
   @override
   void initState() {
     super.initState();
+    if (isDesktop) {
+      _unwatchDraft = ref.read(draftStoreProvider.notifier).watchUiTask(() => _files.isNotEmpty || _draft.text.isNotEmpty);
+    }
     _clock = Timer.periodic(const Duration(seconds: 10), (_) => setState(() {}));
   }
 
   @override
   void dispose() {
+    _unwatchDraft?.call();
     _clock.cancel();
     _line.dispose();
     _draft.dispose();
@@ -116,7 +122,10 @@ class _RoomPageState extends ConsumerState<RoomPage> {
     }
   }
 
-  Future<bool> _pasteDesktop(HiveAttachmentLimits limits) async {
+  Future<bool> _pasteDesktop(HiveAttachmentLimits limits) =>
+      ref.read(draftStoreProvider.notifier).editing(() => _pasteDraft(limits));
+
+  Future<bool> _pasteDraft(HiveAttachmentLimits limits) async {
     final roomId = widget.room;
     final big = appL10n.hiveFilesTooBig(hiveFileSize(limits.maxFileBytes));
     final picked = await readDesktopClipboardAttachments(
@@ -138,7 +147,10 @@ class _RoomPageState extends ConsumerState<RoomPage> {
     return true;
   }
 
-  Future<void> _dropFiles(HiveAttachmentLimits limits, List<String> paths) async {
+  Future<void> _dropFiles(HiveAttachmentLimits limits, List<String> paths) =>
+      ref.read(draftStoreProvider.notifier).editing(() => _dropDraft(limits, paths));
+
+  Future<void> _dropDraft(HiveAttachmentLimits limits, List<String> paths) async {
     if (paths.isEmpty) return;
     final roomId = widget.room;
     final big = appL10n.hiveFilesTooBig(hiveFileSize(limits.maxFileBytes));

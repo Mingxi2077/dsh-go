@@ -12229,6 +12229,27 @@ class L10nRu extends L10n {
   String get desktopClose => 'Закрыть';
 
   @override
+  String get desktopTrayMemory => 'Память окна';
+
+  @override
+  String get desktopTrayInstant => 'Быстрый возврат';
+
+  @override
+  String get desktopTraySmart => 'Авто · 10 мин';
+
+  @override
+  String get desktopTrayEco => 'Экономия памяти';
+
+  @override
+  String get desktopTrayInstantDescription => 'Окно остаётся в памяти и открывается мгновенно.';
+
+  @override
+  String get desktopTraySmartDescription => 'Память окна освобождается через 10 минут после сворачивания в трей.';
+
+  @override
+  String get desktopTrayEcoDescription => 'Память окна освобождается сразу. Повторное открытие займёт больше времени.';
+
+  @override
   String get desktopRecent => 'Недавние';
 
   @override
@@ -33285,6 +33306,10 @@ class L10nRu extends L10n {
   String stateAttachmentFileLimit(String name) {
     return 'Файл «$name» превышает 200 МБ';
   }
+
+  @override
+  String get stateDraftAttachmentLimit =>
+      'Во всех черновиках можно хранить до 128 вложений общим объёмом до 400 МБ. Сначала отправьте или удалите часть вложений.';
 
   @override
   String get stateAttachmentTotalLimit => 'Общий размер вложений превышает 400 МБ';

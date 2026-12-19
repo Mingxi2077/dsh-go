@@ -6900,6 +6900,13 @@
   "desktopMaximize": "最大化",
   "desktopRestore": "还原",
   "desktopClose": "关闭",
+  "desktopTrayMemory": "窗口内存",
+  "desktopTrayInstant": "极速恢复",
+  "desktopTraySmart": "智能释放 · 10 分钟",
+  "desktopTrayEco": "极致省内存",
+  "desktopTrayInstantDescription": "窗口常驻内存，随时快速恢复。",
+  "desktopTraySmartDescription": "收进托盘 10 分钟后释放窗口内存。",
+  "desktopTrayEcoDescription": "立即释放窗口内存，再次打开需要稍等。",
   "desktopRecent": "最近",
   "desktopThisComputer": "这台电脑",
   "desktopStarting": "正在启动",
@@ -18511,6 +18518,7 @@
       }
     }
   },
+  "stateDraftAttachmentLimit": "所有草稿合计最多保留 128 个附件、400 MB。请先发送或移除部分附件。",
   "stateAttachmentTotalLimit": "附件总大小超过 400 MB",
   "stateBotFinished": "{name} 完成了工作",
   "@stateBotFinished": {

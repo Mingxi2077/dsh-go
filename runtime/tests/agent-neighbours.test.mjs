@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { rm } from 'node:fs/promises';
 import { test } from 'node:test';
+import { Peers } from '../agent-host/lib/agents/peers.js';
 import { Node } from '../agent-host/lib/hive/node.js';
 import { idOf, offered, stage, tick } from './fixtures/room-stage.mjs';
 
@@ -46,6 +47,61 @@ async function two(t, play, agents = [['claude', 'dsh'], ['codex']]) {
   await known();
   return { phone, home, desk, cut, settle, known, again: n => { cut[n] = join(phone, [home, desk][n].node); } };
 }
+
+test('a remote origin opens and delivers once until the ask ends', async () => {
+  const opening = Promise.withResolvers(), deliveries = [], answers = [];
+  let opens = 0, rejectOpen = false;
+  const peers = new Peers([{
+    owns: () => true, agents: async () => [{ id: 'codex' }], describe: () => undefined, idle: () => true,
+    async open() {
+      const key = `codex/${++opens}`;
+      await opening.promise;
+      if (rejectOpen) throw new Error('open failed');
+      return key;
+    },
+    async deliver(key, id, text) {
+      deliveries.push(text);
+      peers.started(key);
+      peers.took(key, id);
+      return { accepted: true };
+    },
+    stop: key => peers.ended(key, 'stopped'),
+  }]);
+  peers.others = { owns: () => false, answer: ask => answers.push(ask.answer) };
+  const ask = (host = 'home', id = 'a1', text = 'original') => peers.asked({
+    origin: { host, id }, from: `claude/1@${host}`, to: 'codex', text, limit: 5,
+  });
+  const first = ask();
+  await tick();
+  assert.equal(opens, 1);
+  const duplicate = ask('home', 'a1', 'duplicate');
+  await tick();
+  assert.equal(opens, 1);
+  assert.equal(deliveries.length, 0);
+  assert.equal(await duplicate, undefined);
+  opening.resolve();
+  const key = await first;
+  assert.equal(await ask(), undefined);
+  assert.equal(opens, 1);
+  assert.equal(deliveries.length, 1);
+  assert.match(deliveries[0], /original/);
+  peers.said(key, 'done');
+  peers.ended(key);
+  assert.deepEqual(answers, ['done']);
+
+  assert.equal(await ask(), 'codex/2');
+  assert.equal(await ask('other'), 'codex/3');
+  assert.equal(await ask('home', 'a2'), 'codex/4');
+  peers.withdrawn('home', 'a1');
+  assert.equal(await ask(), 'codex/5');
+  peers.lost('home');
+  assert.equal(await ask('other'), undefined);
+  rejectOpen = true;
+  await assert.rejects(ask(), /open failed/);
+  rejectOpen = false;
+  assert.equal(await ask(), 'codex/7');
+  assert.deepEqual(answers, ['done']);
+});
 
 test('an agent asks one on another host, which asks back; the budget goes along and the rest comes back', async t => {
   const heard = [];

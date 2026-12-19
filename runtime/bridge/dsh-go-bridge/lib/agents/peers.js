@@ -224,7 +224,7 @@ export class Peers {
     if (party?.delivery?.id !== id) return;
     const { ctx, replies } = party.delivery;
     for (const item of replies) if (item.kind === 'reply') this.#consume(item.ask);
-    if (ctx?.origin && open(ctx)) this.others.accepted(ctx.origin);
+    if (ctx?.origin && open(ctx)) this.others.accepted?.(ctx.origin);
     if (party.turn) Object.assign(party.turn, { ctx, wakes: party.delivery.wakes }); else party.next = party.delivery;
     party.delivery = undefined;
   }
@@ -339,7 +339,7 @@ export class Peers {
 
   async #send(party, { to, folder, message, reply_to: replyTo, expect_reply: expectReply = true, cancel }, signal) {
     if (cancel !== undefined) {
-      const ask = this.#asks.get(cancel);
+      const ask = this.#asks.get(cancel) ?? [...this.#asks.values()].find(each => each.wire === cancel);
       if (ask?.from !== party.key) throw new PeerError(`you have no ask ${cancel}`);
       if (!open(ask)) return `${cancel} already finished.`;
       const status = await this.#withdraw(ask, true);
@@ -690,13 +690,33 @@ export class Peers {
 
   // ── from and to other hosts (neighbours.js) ────────────────────────────────
 
+  #incoming(host, id) {
+    for (const ask of this.#asks.values()) {
+      if (ask.origin?.host === host && ask.origin.id === id && open(ask)) return ask;
+    }
+  }
+
   /** Somebody there asks; where it went. */
   async asked({ origin, from, label, to, folder, text, limit, root: trace, parent, current }) {
-    const key = await this.#received(from, label, to, folder, current), root = { spent: 0, limit, trace: trace ?? origin.id };
-    if (!key || (current && !current())) { if (key) this.unclaim(key); return; }
+    if (origin?.host && origin.id && this.#incoming(origin.host, origin.id)) return;
+    const root = { spent: 0, limit, trace: trace ?? origin.id };
     origin.parent = parent;
-    const ask = { id: `a${++this.#numbered}`, from, text, to: key, ctx: root, root, state: 'open', origin };
+    const ask = { id: `a${++this.#numbered}`, from, text, to, ctx: root, root, state: 'open', origin };
+    // Register before resolving the destination: duplicates and withdrawals can race the open.
     this.#asks.set(ask.id, ask);
+    let key;
+    try { key = await this.#received(from, label, to, folder, current); }
+    catch (error) {
+      if (!this.#asks.delete(ask.id)) return;
+      throw error;
+    }
+    if (!key || (current && !current())) {
+      this.#asks.delete(ask.id);
+      if (key) this.unclaim(key);
+      return;
+    }
+    if (!open(ask)) return this.unclaim(key);
+    ask.to = key;
     this.#arrive(key, { kind: 'ask', ask });
     return to.startsWith('room/') ? to.split('@')[0] : key;
   }
@@ -741,7 +761,8 @@ export class Peers {
   }
 
   withdrawn(host, id) {
-    for (const ask of this.#asks.values()) if (ask.origin?.host === host && ask.origin.id === id) return this.#withdraw(ask);
+    const ask = this.#incoming(host, id);
+    if (ask) return this.#withdraw(ask);
   }
 
   /** A host is gone with everything that ran there. */
